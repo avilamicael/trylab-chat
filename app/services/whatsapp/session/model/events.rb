@@ -41,6 +41,20 @@ module Whatsapp::Session::Model::Events
     wire_type 'session.connect_failure'
   end
 
+  # What the server is about to replay after a session was down, counted before the events
+  # themselves so a reader can say how much is coming instead of watching the queue move.
+  # The messages arrive afterwards as ordinary `message.received`.
+  class SessionOfflineSyncPreview < Data.define(:messages, :receipts, :notifications, :app_data_changes, :total)
+    include Serializable
+    wire_type 'session.offline_sync_preview'
+  end
+
+  # The replay is over: what did not arrive by now is not coming.
+  class SessionOfflineSyncCompleted < Data.define(:count)
+    include Serializable
+    wire_type 'session.offline_sync_completed'
+  end
+
   class PairingQr < Data.define(:png_data_url, :expires_in_ms)
     include Serializable
     wire_type 'pairing.qr'
@@ -66,7 +80,7 @@ module Whatsapp::Session::Model::Events
     wire_type 'pairing.passkey_request'
   end
 
-  class PairingPasskeyConfirmation < Data.define(:code)
+  class PairingPasskeyConfirmation < Data.define(:request_id, :code)
     include Serializable
     wire_type 'pairing.passkey_confirmation'
   end
@@ -92,10 +106,14 @@ module Whatsapp::Session::Model::Events
     defaults from_me: false
   end
 
-  class MessageRevoked < Data.define(:chat, :sender, :message_id, :by, :timestamp)
+  # `message_author` is who the deletion's key claims wrote the message it deletes, which
+  # is not the same as `sender`: WhatsApp addresses a message by (id, participant), and a
+  # group member can send a revoke naming somebody who did not write it. Null where the
+  # key named nobody.
+  class MessageRevoked < Data.define(:chat, :sender, :message_id, :message_author, :by, :timestamp)
     include Serializable
     wire_type 'message.revoked'
-    coerce chat: Address, sender: Party
+    coerce chat: Address, sender: Party, message_author: Party
 
     def by_self?
       by == 'self'
@@ -113,10 +131,19 @@ module Whatsapp::Session::Model::Events
     end
   end
 
-  class MediaDownloadFailed < Data.define(:chat, :message_id, :reason)
+  class MediaDownloadFailed < Data.define(:chat, :message_id, :reason, :recoverable)
     include Serializable
     wire_type 'media.download_failed'
     coerce chat: Address
+    # Whether the file may still be somewhere the provider can reach: WhatsApp drops a
+    # file off its CDN long before the sender's phone forgets it, and asking for it again
+    # is what recovers a message that sat in a backlog. Everything else here is the file
+    # being gone.
+    #
+    # False is what a provider that predates the field says by saying nothing, and it is
+    # the half that changes nothing: the bubble is flagged and nobody comes back for the
+    # bytes, which is what this event has always meant.
+    defaults recoverable: false
   end
 
   class CommandFailed < Data.define(:command_id, :command_type, :message_id, :error)
@@ -198,17 +225,9 @@ module Whatsapp::Session::Model::Events
     coerce groups: [Address]
   end
 
-  class AccountReachoutTimelock < Data.define(:reachout_time_lock)
-    include Serializable
-    wire_type 'account.reachout_timelock'
-  end
-
-  class AccountNewChatCap < Data.define(:new_chat_cap)
-    include Serializable
-    wire_type 'account.new_chat_cap'
-  end
-
-  class CallOffer < Data.define(:call_id, :from, :video, :timestamp)
+  # `sdp` is the connector's WebRTC offer, present only on a 1:1 voice call of a session
+  # connected with `calls.answer`: it is what lets the browser answer the call.
+  class CallOffer < Data.define(:call_id, :from, :video, :timestamp, :sdp)
     include Serializable
     wire_type 'call.offer'
     coerce from: Party
@@ -219,6 +238,13 @@ module Whatsapp::Session::Model::Events
     include Serializable
     wire_type 'call.terminate'
     coerce from: Party
+  end
+
+  # The callee picked up a call placed with `call.start`; `sdp` is the connector's WebRTC
+  # answer for the browser.
+  class CallAnswered < Data.define(:call_id, :sdp)
+    include Serializable
+    wire_type 'call.answered'
   end
 
   class HistorySync < Data.define(:kind, :progress, :data)
@@ -241,11 +267,12 @@ module Whatsapp::Session::Model::Events
 
   CLASSES = [
     SessionState, SessionLoggedOut, SessionStreamReplaced, SessionTemporaryBan, SessionClientOutdated,
-    SessionConnectFailure, PairingQr, PairingCode, PairingSuccess, PairingError, PairingPasskeyRequest,
+    SessionConnectFailure, SessionOfflineSyncPreview, SessionOfflineSyncCompleted,
+    PairingQr, PairingCode, PairingSuccess, PairingError, PairingPasskeyRequest,
     PairingPasskeyConfirmation, MessageReceived, MessageReceipt, MessageEdited, MessageRevoked, MessageReaction,
     MediaDownloadFailed, CommandFailed, ChatPresence, PresenceUpdate, ContactPictureChanged, ContactIdentityChanged,
-    GroupJoined, GroupUpdated, GroupPictureChanged, GroupActivity, AccountReachoutTimelock, AccountNewChatCap,
-    CallOffer, CallTerminate, HistorySync, Raw
+    GroupJoined, GroupUpdated, GroupPictureChanged, GroupActivity,
+    CallOffer, CallTerminate, CallAnswered, HistorySync, Raw
   ].freeze
 
   BY_TYPE = CLASSES.index_by(&:wire_type).freeze

@@ -59,6 +59,33 @@ RSpec.describe Account do
     end
   end
 
+  describe '#enforce_mfa?' do
+    let(:account) { create(:account) }
+
+    before do
+      skip('Skipping since MFA is not configured in this environment') unless Chatwoot.encryption_configured?
+    end
+
+    it 'returns false by default' do
+      expect(account.enforce_mfa?).to be false
+    end
+
+    it 'returns true when setting enabled' do
+      account.update!(enforce_mfa: true)
+      expect(account.reload.enforce_mfa?).to be true
+    end
+
+    it 'rejects non-boolean values via settings schema' do
+      expect { account.update!(enforce_mfa: 'true') }.to raise_error(ActiveRecord::RecordInvalid)
+    end
+
+    it 'returns false when MFA feature is unavailable' do
+      account.update!(enforce_mfa: true)
+      allow(Chatwoot).to receive(:mfa_enabled?).and_return(false)
+      expect(account.enforce_mfa?).to be false
+    end
+  end
+
   describe 'captain defaults for new accounts' do
     it 'does not store Captain model overrides or enable premium Captain features' do
       InstallationConfig.find_or_initialize_by(name: 'ACCOUNT_LEVEL_FEATURE_DEFAULTS').update!(
@@ -69,7 +96,6 @@ RSpec.describe Account do
       account = create(:account)
 
       expect(account).not_to be_feature_enabled('captain_integration')
-      expect(account).not_to be_feature_enabled('captain_integration_v2')
       expect(account.captain_models).to be_nil
     end
   end
@@ -151,7 +177,15 @@ RSpec.describe Account do
         feature_api_and_webhooks: 1 << 2,
         feature_whatsapp_reconfigure: 1 << 3,
         feature_whatsapp_embedded_signup_inbox_creation: 1 << 4,
-        feature_delayed_automations: 1 << 5
+        feature_delayed_automations: 1 << 5,
+        feature_audit_log_ip_address: 1 << 6,
+        feature_captain_classifier: 1 << 7,
+        feature_conversation_monitors: 1 << 8,
+        feature_campaign_analytics: 1 << 9,
+        feature_company_enrichment: 1 << 10,
+        feature_stripe_integration: 1 << 11,
+        feature_mobile_voice_push: 1 << 12,
+        feature_auto_translate: 1 << 13
       )
       expect(described_class.flag_mapping['feature_flags_ext_1'][:feature_whatsapp_manual_transfer]).to eq(1)
       expect(described_class.flag_mapping['feature_flags_ext_1'][:feature_data_import]).to eq(2)
@@ -293,6 +327,15 @@ RSpec.describe Account do
       it 'allows null values' do
         account.settings = { auto_resolve_after: nil }
         expect(account).to be_valid
+      end
+
+      it 'keeps a saved value valid after the minimum is raised' do
+        with_modified_env AUTO_RESOLVE_MIN_MINUTES: '5' do
+          account.update!(auto_resolve_after: 5)
+        end
+
+        expect(account.reload.update(name: 'Renamed')).to be(true)
+        expect(account.update(auto_resolve_after: 6)).to be(false)
       end
     end
 
@@ -492,6 +535,95 @@ RSpec.describe Account do
     end
   end
 
+  describe 'brand_url' do
+    let(:account) { create(:account) }
+
+    # The value lands in the href of the email footer, where a relative one resolves against
+    # the mail client and goes nowhere.
+    it 'rejects a URL without a scheme' do
+      account.brand_url = 'example.com'
+
+      expect(account).not_to be_valid
+      expect(account.errors[:brand_url]).to include('must start with http:// or https://')
+    end
+
+    it 'rejects a scheme that is not http' do
+      account.brand_url = 'javascript:alert(1)'
+
+      expect(account).not_to be_valid
+    end
+
+    it 'accepts an absolute http(s) URL' do
+      account.brand_url = 'https://www.cafe-exemplo.com.br'
+
+      expect(account).to be_valid
+    end
+
+    it 'accepts an empty value, which falls back to the installation' do
+      account.brand_url = ''
+
+      expect(account).to be_valid
+    end
+  end
+
+  describe 'brand_name' do
+    let(:account) { create(:account) }
+
+    # A branded layout a customer already stored in email_templates renders the value raw, and
+    # this is the first time an account administrator rather than a super admin writes it.
+    it 'rejects markup' do
+      account.brand_name = '<img src=x onerror=alert(1)>'
+
+      expect(account).not_to be_valid
+      expect(account.errors[:brand_name]).to include('cannot contain < or >')
+    end
+
+    # settings is jsonb and strong parameters keep a JSON scalar's type, so a non-string value
+    # reaches the validator as one. It has to come back 422, not 500.
+    it 'reports a non-string value instead of raising' do
+      account.brand_name = 123
+
+      expect { account.valid? }.not_to raise_error
+      expect(account).not_to be_valid
+    end
+
+    it 'accepts a name with characters the layout escapes' do
+      account.brand_name = 'Ben & Jerry\'s "best"'
+
+      expect(account).to be_valid
+    end
+  end
+
+  describe 'brand_logo_email' do
+    let(:account) { create(:account) }
+
+    def attach(io, filename, content_type)
+      account.brand_logo_email.attach(io: io, filename: filename, content_type: content_type)
+    end
+
+    it 'accepts a raster image' do
+      attach(Rails.root.join('spec/assets/avatar.png').open, 'avatar.png', 'image/png')
+
+      expect(account).to be_valid
+    end
+
+    # No mail client renders SVG, so accepting one would put a broken image at the top of every
+    # email the account sends.
+    it 'rejects a format email cannot render' do
+      attach(Rails.root.join('spec/assets/sample.pdf').open, 'sample.pdf', 'application/pdf')
+
+      expect(account).not_to be_valid
+      expect(account.errors[:brand_logo_email]).to include('must be a PNG, JPG or GIF')
+    end
+
+    it 'rejects an image heavier than the cap' do
+      attach(StringIO.new('0' * (Account::BRAND_LOGO_EMAIL_MAX_SIZE + 1)), 'grande.png', 'image/png')
+
+      expect(account).not_to be_valid
+      expect(account.errors[:brand_logo_email]).to include('is larger than 2 MB')
+    end
+  end
+
   describe 'captain_preferences' do
     let(:account) { create(:account) }
 
@@ -511,7 +643,7 @@ RSpec.describe Account do
       end
 
       it 'returns GPT-5.2 for assistant when Captain V2 is enabled' do
-        account.enable_features!('captain_integration_v2')
+        account.enable_features!('captain_integration')
 
         expect(account.captain_preferences[:models]['assistant']).to eq('gpt-5.2')
         expect(account.reload.captain_models).to be_nil
@@ -544,14 +676,14 @@ RSpec.describe Account do
 
     describe 'validation' do
       it 'rejects invalid model for a feature' do
-        account.captain_models = { 'label_suggestion' => 'gpt-5.1' }
+        account.captain_models = { 'help_center_query_translation' => 'gpt-5.1' }
 
         expect(account).not_to be_valid
-        expect(account.errors[:captain_models].first).to include('not a valid model for label_suggestion')
+        expect(account.errors[:captain_models].first).to include('not a valid model for help_center_query_translation')
       end
 
       it 'accepts valid model for a feature' do
-        account.captain_models = { 'editor' => 'gpt-4.1-mini', 'label_suggestion' => 'gpt-4.1-nano' }
+        account.captain_models = { 'editor' => 'gpt-4.1-mini', 'help_center_query_translation' => 'gpt-4.1-nano' }
 
         expect(account).to be_valid
       end

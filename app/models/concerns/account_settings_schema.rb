@@ -8,11 +8,14 @@ module AccountSettingsSchema
     'type': 'object',
     'properties':
       {
-        'auto_resolve_after': { 'type': %w[integer null], 'minimum': 10, 'maximum': 1_439_856 },
+        'auto_resolve_after': { 'type': %w[integer null], 'maximum': 1_439_856 },
         'auto_resolve_message': { 'type': %w[string null] },
         'auto_resolve_ignore_waiting': { 'type': %w[boolean null] },
         'audio_transcriptions': { 'type': %w[boolean null] },
+        'auto_translate': { 'type': %w[boolean null] },
+        'translation_provider': { 'type': %w[string null], 'enum': ['captain', 'google_translate', nil] },
         'auto_resolve_label': { 'type': %w[string null] },
+        'enforce_mfa': { 'type': %w[boolean null] },
         'keep_pending_on_bot_failure': { 'type': %w[boolean null] },
         'hide_agent_unassigned_tab': { 'type': %w[boolean null] },
         'hide_agent_all_tab': { 'type': %w[boolean null] },
@@ -21,6 +24,9 @@ module AccountSettingsSchema
         'whatsapp_uazapi_disabled': { 'type': %w[boolean null] },
         'captain_auto_resolve_mode': { 'type': %w[string null], 'enum': ['evaluated', 'legacy', 'disabled', nil] },
         'captain_false_promise_harness_enabled': { 'type': %w[boolean null] },
+        'brand_name': { 'type': %w[string null], 'maxLength': 255 },
+        'brand_url': { 'type': %w[string null], 'maxLength': 2000 },
+        'brand_color': { 'type': %w[string null], 'pattern': '^(#(\\h{3}|\\h{6}))?$' },
         'conversation_required_attributes': {
           'type': %w[array null],
           'items': { 'type': 'string' }

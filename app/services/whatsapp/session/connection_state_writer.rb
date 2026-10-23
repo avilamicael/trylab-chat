@@ -30,11 +30,34 @@ class Whatsapp::Session::ConnectionStateWriter
   PAIRING_KEYS = %w[phone_number lid].freeze
 
   # The two ways a pairing really ends. Everything else is a connection that may come back.
-  PAIRING_ENDED = [WRONG_PHONE_ERROR, 'logged_out'].freeze
+  PAIRING_ENDED = [WRONG_PHONE_ERROR, 'logged_out', 'logged_out_by_request'].freeze
+
+  # The account itself gone, by a logout or by its owner removing the device on the phone:
+  # PAIRING_ENDED without the quarantine, which says whose account it was and not that it
+  # left.
+  UNLINKED = %w[logged_out logged_out_by_request].freeze
+
+  # Only has to outlive the retries of the logout that are still scheduled, and the repeats
+  # of the quarantine that can still arrive behind them. A mark that expires on an inbox
+  # left quarantined for longer costs one more round of logouts nobody needed.
+  UNLINKED_TTL = 1.day
 
   # Quarantined: the connection belongs to somebody else's WhatsApp account.
   def self.disowned?(channel)
     channel.provider_connection.to_h['error_code'] == WRONG_PHONE_ERROR
+  end
+
+  # The account under quarantine has been unlinked since. Kept apart from the record because
+  # the record cannot say it: a close names no number, so the event that reports the
+  # unlink is written as the same quarantine it arrived into, and the logout job would
+  # otherwise go on retrying against an account that is gone, unable to tell that from a
+  # connector that is not answering.
+  def self.unlinked?(channel)
+    Redis::Alfred.get(unlinked_key(channel)).present?
+  end
+
+  def self.unlinked_key(channel)
+    "WHATSAPP::SESSION::UNLINKED::#{channel.id}"
   end
 
   attr_reader :channel
@@ -53,7 +76,10 @@ class Whatsapp::Session::ConnectionStateWriter
   # the lock, which is the only place they mean anything: a caller that reads the record,
   # then asks the provider, then writes, has left a gap in the middle for a second connect,
   # a conversion or a re-pointing to land in.
-  def apply(state, reset: false, attempt: nil, provider: nil, instance: nil)
+  #
+  # `answering: true` says the state is a connect's own answer, which keeps the code or QR
+  # this attempt was already given: see `keep_issued`.
+  def apply(state, reset: false, attempt: nil, provider: nil, instance: nil, answering: false) # rubocop:disable Metrics/ParameterLists
     written = nil
 
     result = channel.with_lock do
@@ -64,7 +90,8 @@ class Whatsapp::Session::ConnectionStateWriter
       persisted = channel.provider_connection.presence || {}
       next :stale if refuse?(written, persisted, attempt: attempt, provider: provider, instance: instance)
 
-      payload = merge(written, persisted)
+      remember_unlink(state, written)
+      payload = merge(written, persisted, answering: answering)
       next :unchanged if payload == persisted
 
       channel.update_provider_connection!(payload)
@@ -80,7 +107,7 @@ class Whatsapp::Session::ConnectionStateWriter
     # unchanged and the logout is never asked for again. The job re-reads the quarantine
     # and stands down when it is gone, so asking twice costs nothing.
     if %i[written unchanged].include?(result)
-      ensure_logout(written)
+      ensure_logout(state, written)
       end_backfill
     end
     result
@@ -103,10 +130,32 @@ class Whatsapp::Session::ConnectionStateWriter
     Whatsapp::Session::HistoryBackfill.close!(channel)
   end
 
-  def ensure_logout(written)
+  # An account that already left needs no logout.
+  def ensure_logout(received, written)
     return unless written.error == WRONG_PHONE_ERROR
+    return if UNLINKED.include?(received.error)
 
     Whatsapp::Session::LogoutJob.perform_later(channel)
+  end
+
+  # Read off the state as it arrived, because the quarantine has already rewritten the one
+  # being persisted: what it was before is the only place that says whether the account
+  # left or is still on the session.
+  #
+  # Under the row lock, in the order the states are accepted. After it, an unlink and a
+  # newer wrong account applied at the same time could reach Redis the other way round, and
+  # the mark the older one leaves would stand the new account's logout down before it was
+  # ever sent.
+  def remember_unlink(received, written)
+    return unless written.error == WRONG_PHONE_ERROR
+
+    if UNLINKED.include?(received.error)
+      Redis::Alfred.set(self.class.unlinked_key(channel), '1', ex: UNLINKED_TTL)
+    elsif wrong_phone?(received)
+      # A wrong account on the session again, and the mark a previous one left says nothing
+      # about this one.
+      Redis::Alfred.delete(self.class.unlinked_key(channel))
+    end
   end
 
   # Two ways a state can belong to the wrong account. It can name the wrong number, which
@@ -138,7 +187,7 @@ class Whatsapp::Session::ConnectionStateWriter
     configured.present? && paired.present? && !Whatsapp::Session::PhoneMatch.same_number?(configured, paired)
   end
 
-  def merge(state, persisted)
+  def merge(state, persisted, answering: false)
     payload = state.to_h
     # The sentence is what the dashboard renders, and the key is what code compares
     # against: the sentence depends on the locale in force when it was written and on
@@ -151,6 +200,8 @@ class Whatsapp::Session::ConnectionStateWriter
     payload['connection'] ||= persisted['connection']
     payload['epoch'] ||= persisted['epoch']
     carry_pairing(payload, persisted)
+    keep_issued(payload, persisted, answering)
+    carry_rerouting(payload, persisted)
     STICKY_KEYS.each do |key|
       payload[key] = persisted[key] if payload[key].nil? && persisted[key].present?
     end
@@ -164,7 +215,46 @@ class Whatsapp::Session::ConnectionStateWriter
   # event, and the live update would then overwrite a correctly localized REST value with
   # it. This matches what the Baileys handler has always done.
   def translate(key)
-    I18n.t("errors.inboxes.channel.provider_connection.#{key}", default: key.to_s.humanize)
+    scoped = "errors.inboxes.channel.provider_connection.#{key}"
+    return I18n.t(scoped) if I18n.exists?(scoped, :en)
+
+    # A reason nobody wrote a sentence for. The humanized key keeps the dashboard from
+    # showing a blank, and it is English in every locale, so it can only ever be a
+    # placeholder. Silent, it stays one: `pairing_timeout` reached an operator as
+    # "Pairing timeout" for as long as the key existed, in a codebase that already had a
+    # sentence written for exactly that failure under a name nothing sends. The log line
+    # is what turns the next one into something somebody finds.
+    Rails.logger.warn("[WHATSAPP] no sentence written for provider connection reason #{key.inspect}")
+    key.to_s.humanize
+  end
+
+  # A reconnect the connector is making on purpose (a proxy change) arrives as
+  # `reconnecting` with `rerouting`, and then as the `connecting` of its redial, which says
+  # nothing about why. Carried onto that one only: it is still the same reconnect, and
+  # dropped there the conversation shows the banner to link the device again, and the
+  # modal the QR loader, for the second the redial takes on an account that is paired.
+  # Anything else ends it: the session opening or closing, an error, a pairing starting.
+  def carry_rerouting(payload, persisted)
+    return unless persisted['rerouting'] && payload['connection'] == 'connecting'
+    return if payload.values_at('error', 'qr_data_url', 'pairing_code').any?(&:present?)
+
+    payload['rerouting'] = true
+  end
+
+  # A connect's answer can land after the code or QR it led to. The connector answers a
+  # pairing connect only once it has published the code, and that event may already have
+  # been filed while the request was still waiting, so an answer that carries neither,
+  # written as a whole state, cleared what the operator had just been shown (#774). The
+  # claim cleared the record for this attempt before the provider was asked, and the fence
+  # has already refused an answer for any other attempt, so whatever is there was issued
+  # for this one. An answer with something of its own, or that ends the attempt, wins.
+  ISSUED_KEYS = %w[qr_data_url pairing_code].freeze
+
+  def keep_issued(payload, persisted, answering)
+    return unless answering && payload['connection'] == 'connecting'
+    return if payload.values_at('error', *ISSUED_KEYS).any?(&:present?)
+
+    ISSUED_KEYS.each { |key| payload[key] = persisted[key] if persisted[key].present? }
   end
 
   def carry_pairing(payload, persisted)

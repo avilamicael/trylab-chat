@@ -1,10 +1,13 @@
-# Per-account switches for the WhatsApp session providers, and they are named for what
-# they do: a provider this deployment serves is offered to every account, and these take
-# it away from one. Nothing has to be set for a provider to be on offer.
+# Per-account switches for the WhatsApp session providers. Both are on offer to an account
+# nobody has touched, and each switch takes its provider away from one account.
 #
-# What decides whether a provider is served at all is its descriptor, not these: `native`
-# needs a connector reachable on this deployment's Redis and answers `available?` on
-# that. These only withdraw something already on offer.
+# What decides whether a provider is served **at all** is still its descriptor, not
+# these: `native` needs the connector, which an installation turns off with
+# WHATSAPP_CONNECTOR_ENABLED=false, and answers `available?` on that. These narrow what the
+# descriptor already allows, and neither can offer a provider this deployment does not serve.
+#
+# `native` was opt-in while it was rolled out to named accounts (`whatsapp_native_enabled`).
+# That key stays in the settings of the accounts it was set on and decides nothing now.
 #
 # They live in the `settings` jsonb (see the "Account-level toggles" section in
 # AGENTS.md), keyed by name, so bit positions never drift between CE and Pro.
@@ -18,7 +21,12 @@ module AccountWhatsappProviders
     store_accessor :settings, :whatsapp_native_disabled, :whatsapp_uazapi_disabled
   end
 
-  # The superadmin form posts "1"/"0" and the settings JSON schema only accepts booleans.
+  # Deliberately not on the super admin form: withdrawing a provider from an account is a
+  # console step. No API writes them either: the account endpoint permits only its own list
+  # of settings, and the Platform API does not take `settings` at all.
+  #
+  # The cast stays because a console line can type "1", and the settings JSON schema only
+  # accepts booleans.
   def whatsapp_native_disabled=(value)
     super(ActiveModel::Type::Boolean.new.cast(value))
   end

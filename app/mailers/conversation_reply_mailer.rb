@@ -1,4 +1,4 @@
-class ConversationReplyMailer < ApplicationMailer
+class ConversationReplyMailer < ApplicationMailer # rubocop:disable Metrics/ClassLength
   # We needs to expose large attachments to the view as links
   # Small attachments are linked as mail attachments directly
   attr_reader :large_attachments
@@ -99,7 +99,7 @@ class ConversationReplyMailer < ApplicationMailer
         business_name: business_name
       ).build
     else
-      I18n.t('conversations.reply.email.header.professional_name', business_name: business_name, from_email: sender_email)
+      format_email_with_name(business_name, sender_email)
     end
   end
 
@@ -120,15 +120,11 @@ class ConversationReplyMailer < ApplicationMailer
   end
 
   def mail_subject
-    subject = @conversation.additional_attributes['mail_subject']
+    subject = @message&.forwarded? ? forwarded_subject : @conversation.additional_attributes['mail_subject']
     return "[##{@conversation.display_id}] #{I18n.t('conversations.reply.email_subject')}" if subject.nil?
+    return "Fwd: #{subject}" if @message&.forwarded?
 
-    chat_count = @conversation.messages.chat.count
-    if chat_count > 1
-      "Re: #{subject}"
-    else
-      subject
-    end
+    @conversation.messages.chat.count > 1 ? "Re: #{subject}" : subject
   end
 
   def reply_email
@@ -155,11 +151,14 @@ class ConversationReplyMailer < ApplicationMailer
 
   def custom_message_id
     last_message = @message || @messages&.last
+    return "<forward/#{last_message.id}@#{channel_email_domain}>" if last_message&.forwarded?
 
     "<conversation/#{@conversation.uuid}/messages/#{last_message&.id}@#{channel_email_domain}>"
   end
 
   def in_reply_to_email
+    return if @message&.forwarded?
+
     conversation_reply_email_id || "<account/#{@account.id}/conversation/#{@conversation.uuid}@#{channel_email_domain}>"
   end
 
@@ -175,7 +174,12 @@ class ConversationReplyMailer < ApplicationMailer
   end
 
   def references_header
-    build_references_header(@conversation, in_reply_to_email)
+    build_references_header(@conversation, in_reply_to_email).presence
+  end
+
+  def forwarded_subject
+    forwarded_message = @conversation.messages.find_by(id: @message.content_attributes['forwarded_message_id'])
+    forwarded_message&.content_attributes&.dig('email', 'subject').presence || @conversation.additional_attributes['mail_subject']
   end
 
   def cc_bcc_emails
@@ -207,10 +211,23 @@ class ConversationReplyMailer < ApplicationMailer
   end
 
   def choose_layout
-    return 'mailer/base' if branded_email_layout_action?
+    return 'mailer/base' if branded_email_layout_action? || csat_survey_action?
     return false if action_name == 'reply_without_summary' || action_name == 'email_reply'
 
     'mailer/base'
+  end
+
+  # Replies go out bare because they are turns inside an email thread, and wrapping each one
+  # in a branded card would clutter the exchange. The CSAT survey is the opposite: a
+  # self-contained system message that closes the conversation, and the layout is what gives
+  # it the installation's logo and colours. This is the file layout, which every other
+  # notification already uses; replacing it with a database one stays premium.
+  def csat_survey_action?
+    return @message.input_csat? if @message.present?
+
+    # any?, not all?: the notification debounce can batch a plain reply together with the
+    # survey, and that batch still has to carry the branding the survey depends on.
+    @messages.present? && @messages.any?(&:input_csat?)
   end
 
   def branded_email_layout_action?

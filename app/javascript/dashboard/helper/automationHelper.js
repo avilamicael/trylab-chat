@@ -3,12 +3,14 @@ import {
   DEFAULT_CONVERSATION_CONDITION,
   DEFAULT_MESSAGE_CREATED_CONDITION,
   DEFAULT_OTHER_CONDITION,
+  MESSAGE_LEVEL_EVENTS,
 } from 'dashboard/constants/automation';
 import {
   OPERATOR_TYPES_1,
   OPERATOR_TYPES_3,
   OPERATOR_TYPES_4,
 } from 'dashboard/routes/dashboard/settings/automation/operators';
+import { CAPTAIN_CONDITION } from 'dashboard/routes/dashboard/settings/automation/constants';
 import actionQueryGenerator from './actionQueryGenerator';
 import filterQueryGenerator from './filterQueryGenerator';
 
@@ -106,6 +108,7 @@ const ACTION_ICONS = {
   resolve_conversation: 'i-lucide-circle-check',
   change_priority: 'i-lucide-signal-high',
   add_sla: 'i-lucide-gauge',
+  remove_custom_attribute: 'i-lucide-eraser',
 };
 
 const DEFAULT_ACTION_ICON = 'i-lucide-zap';
@@ -144,11 +147,19 @@ export const generateLabelOptions = labels =>
     color: label.color,
   }));
 
+// The action names the attribute by its key, which is what the conversation stores it under.
+const generateCustomAttributeOptions = (attributes = []) =>
+  attributes.map(attribute => ({
+    id: attribute.attribute_key,
+    name: attribute.attribute_display_name,
+  }));
+
 export const getActionOptions = ({
   agents,
   teams,
   labels,
   slaPolicies,
+  conversationCustomAttributes,
   type,
   addNoneToListFn,
   priorityOptions,
@@ -163,6 +174,9 @@ export const getActionOptions = ({
     remove_label: generateLabelOptions(labels),
     change_priority: priorityOptions,
     add_sla: slaPolicies,
+    remove_custom_attribute: generateCustomAttributeOptions(
+      conversationCustomAttributes
+    ),
   };
   return actionsMap[type];
 };
@@ -182,6 +196,7 @@ export const getConditionOptions = ({
   type,
   priorityOptions,
   messageTypeOptions,
+  senderTypeOptions,
 }) => {
   if (isCustomAttributeCheckbox(customAttributes, type)) {
     return booleanFilterOptions;
@@ -203,6 +218,8 @@ export const getConditionOptions = ({
     country_code: countries,
     message_type: messageTypeOptions,
     private_note: booleanFilterOptions,
+    sender_id: agents,
+    sender_type: senderTypeOptions,
     priority: priorityOptions,
     group_type: [
       { id: 'individual', name: 'Individual' },
@@ -236,7 +253,8 @@ export const getFileName = (action, files = []) => {
 };
 
 export const getDefaultConditions = eventName => {
-  if (eventName === 'message_created') {
+  if (eventName === 'monitor_matched') return [];
+  if (MESSAGE_LEVEL_EVENTS.includes(eventName)) {
     return structuredClone(DEFAULT_MESSAGE_CREATED_CONDITION);
   }
   if (
@@ -269,10 +287,34 @@ export const getStandardAttributeInputType = (automationTypes, event, key) => {
 
 export const generateAutomationPayload = payload => {
   const automation = JSON.parse(JSON.stringify(payload));
-  automation.conditions[automation.conditions.length - 1].query_operator = null;
-  automation.conditions = filterQueryGenerator(automation.conditions).payload;
+  if (automation.conditions.length) {
+    automation.conditions[automation.conditions.length - 1].query_operator =
+      null;
+    automation.conditions = filterQueryGenerator(automation.conditions, {
+      useLocalTimezone: false,
+    }).payload;
+  }
   automation.actions = actionQueryGenerator(automation.actions);
   return automation;
+};
+
+/**
+ * Summarise the Captain conditions of a rule payload for usage metrict.
+ * @param {Object} automation - The automation payload (API shape).
+ * @returns {Object|null} Tracking attributes, or null when the rule has no Captain condition.
+ */
+export const getCaptainConditionUsage = automation => {
+  const captainConditions = automation.conditions.filter(
+    condition => condition.attribute_key === CAPTAIN_CONDITION.key
+  );
+  if (!captainConditions.length) return null;
+
+  return {
+    eventName: automation.event_name,
+    captainConditions: captainConditions.length,
+    totalConditions: automation.conditions.length,
+    operators: captainConditions.map(condition => condition.filter_operator),
+  };
 };
 
 export const formatDelay = minutes => {

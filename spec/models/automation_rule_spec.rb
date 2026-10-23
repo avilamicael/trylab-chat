@@ -188,6 +188,131 @@ RSpec.describe AutomationRule do
     end
   end
 
+  describe 'Captain conditions' do
+    let(:account) { create(:account) }
+    let(:rule) do
+      build(:automation_rule, account: account, conditions: [
+              { 'attribute_key' => 'captain_condition', 'filter_operator' => 'detects',
+                'values' => ['the customer wants a refund'], 'query_operator' => nil }
+            ])
+    end
+
+    it 'is allowed when the account has the Captain Classifier feature' do
+      account.enable_features!('captain_classifier')
+
+      expect(rule).to be_valid
+    end
+
+    it 'is rejected without the feature' do
+      expect(rule).not_to be_valid
+      expect(rule.errors[:conditions]).to include('Captain conditions require the Captain Classifier feature.')
+    end
+
+    it 'is rejected with an operator Captain does not support' do
+      account.enable_features!('captain_classifier')
+      rule.conditions.first['filter_operator'] = 'contains'
+
+      expect(rule).not_to be_valid
+      expect(rule.errors[:conditions]).to include('Captain conditions support only the detects and does_not_detect operators.')
+    end
+
+    it 'is rejected without a description of what to detect' do
+      account.enable_features!('captain_classifier')
+      rule.conditions.first['values'] = ['']
+
+      expect(rule).not_to be_valid
+      expect(rule.errors[:conditions]).to include('Captain conditions need exactly one description of what to detect.')
+    end
+
+    it 'is rejected when the description is not given as a list' do
+      account.enable_features!('captain_classifier')
+      rule.conditions.first['values'] = 'the customer wants a refund'
+
+      expect(rule).not_to be_valid
+      expect(rule.errors[:conditions]).to include('Captain conditions need exactly one description of what to detect.')
+    end
+
+    it 'is rejected with more than one description' do
+      account.enable_features!('captain_classifier')
+      rule.conditions.first['values'] = ['the customer wants a refund', 'the customer is angry']
+
+      expect(rule).not_to be_valid
+      expect(rule.errors[:conditions]).to include('Captain conditions need exactly one description of what to detect.')
+    end
+
+    it 'is rejected when the description is not text' do
+      account.enable_features!('captain_classifier')
+      rule.conditions.first['values'] = [42]
+
+      expect(rule).not_to be_valid
+      expect(rule.errors[:conditions]).to include('Captain conditions need exactly one description of what to detect.')
+    end
+
+    it 'accepts a description at the length limit' do
+      account.enable_features!('captain_classifier')
+      rule.conditions.first['values'] = ['a' * 500]
+
+      expect(rule).to be_valid
+    end
+
+    it 'is rejected with a description over the length limit' do
+      account.enable_features!('captain_classifier')
+      rule.conditions.first['values'] = ['a' * 501]
+
+      expect(rule).not_to be_valid
+      expect(rule.errors[:conditions]).to include('Captain condition descriptions can have at most 500 characters.')
+    end
+
+    context 'when the feature is revoked after the rule was saved' do
+      let(:status_condition) do
+        { 'attribute_key' => 'status', 'filter_operator' => 'equal_to', 'values' => ['open'], 'query_operator' => 'AND' }
+      end
+
+      before do
+        account.enable_features!('captain_classifier')
+        rule.save!
+        account.disable_features!('captain_classifier')
+      end
+
+      it 'can still be deactivated' do
+        expect(rule.update(active: false)).to be(true)
+      end
+
+      it 'keeps its Captain condition while the rest of the rule changes' do
+        rule.assign_attributes(name: 'Renamed', conditions: [status_condition, rule.conditions.first])
+
+        expect(rule).to be_valid
+      end
+
+      it 'can drop its Captain condition' do
+        rule.conditions = [status_condition.merge('query_operator' => nil)]
+
+        expect(rule).to be_valid
+      end
+
+      it 'cannot change what Captain detects' do
+        rule.conditions = [rule.conditions.first.merge('values' => ['the customer is angry'])]
+
+        expect(rule).not_to be_valid
+        expect(rule.errors[:conditions]).to include('Captain conditions require the Captain Classifier feature.')
+      end
+
+      it 'cannot gain another Captain condition' do
+        rule.conditions = [rule.conditions.first.merge('query_operator' => 'OR'),
+                           rule.conditions.first.merge('values' => ['the customer is angry'])]
+
+        expect(rule).not_to be_valid
+      end
+
+      it 'cannot gain a copy of its saved Captain condition' do
+        rule.conditions = [rule.conditions.first.merge('query_operator' => 'OR'), rule.conditions.first]
+
+        expect(rule).not_to be_valid
+        expect(rule.errors[:conditions]).to include('Captain conditions require the Captain Classifier feature.')
+      end
+    end
+  end
+
   describe 'execution_delay validations' do
     let(:rule) { build(:automation_rule, account: create(:account)) }
 
@@ -225,12 +350,106 @@ RSpec.describe AutomationRule do
       expect(rule.errors[:execution_delay]).to include('cannot be used with attribute_changed conditions.')
     end
 
+    it 'allows a delayed message rule with a label condition' do
+      rule.event_name = 'message_created'
+      rule.execution_delay = 60
+      rule.conditions = [{ 'attribute_key' => 'labels', 'filter_operator' => 'equal_to',
+                           'values' => ['feature'], 'query_operator' => nil }]
+
+      expect(rule).to be_valid
+    end
+
+    it 'rejects a delayed conversation-level rule with a label condition' do
+      rule.event_name = 'conversation_updated'
+      rule.execution_delay = 60
+      rule.conditions = [{ 'attribute_key' => 'labels', 'filter_operator' => 'equal_to',
+                           'values' => ['feature'], 'query_operator' => nil }]
+
+      expect(rule).not_to be_valid
+      expect(rule.errors[:execution_delay]).to include('only supports status and inbox conditions for conversation-level events.')
+    end
+
     it 'rejects a delayed conversation-level rule with a mutable non-status condition' do
       rule.event_name = 'conversation_updated'
       rule.execution_delay = 60
       rule.conditions = [{ 'attribute_key' => 'priority', 'filter_operator' => 'equal_to', 'values' => ['urgent'], 'query_operator' => nil }]
       expect(rule).not_to be_valid
       expect(rule.errors[:execution_delay]).to include('only supports status and inbox conditions for conversation-level events.')
+    end
+
+    # A delayed rule anchors its due time on `waiting_since` or on the message's creation and dedupes its
+    # episode by message id, and an edit has neither: an edit of an hour-old message would be overdue the
+    # moment it armed, and a second edit of the same message could not arm at all. Refused until the
+    # scheduling knows about edits, rather than armed on an anchor that does not describe it (#648).
+    it 'rejects a delayed message_edited rule with a content condition' do
+      rule.event_name = 'message_edited'
+      rule.execution_delay = 60
+      rule.conditions = [{ 'attribute_key' => 'content', 'filter_operator' => 'contains', 'values' => ['orçamento'], 'query_operator' => nil }]
+      expect(rule).not_to be_valid
+      expect(rule.errors[:execution_delay]).to include('is not supported for rules triggered by an edit.')
+    end
+
+    # The conditions are not what makes it unsupported: the anchor is. An inbox filter would otherwise
+    # walk through the whitelist written for conversation-level events.
+    it 'rejects a delayed message_edited rule whose conditions are all whitelisted' do
+      rule.event_name = 'message_edited'
+      rule.execution_delay = 60
+      rule.conditions = [{ 'attribute_key' => 'inbox_id', 'filter_operator' => 'equal_to', 'values' => [1], 'query_operator' => nil }]
+      expect(rule).not_to be_valid
+      expect(rule.errors[:execution_delay]).to include('is not supported for rules triggered by an edit.')
+    end
+
+    it 'rejects a delayed message_edited rule with no conditions at all' do
+      rule.event_name = 'message_edited'
+      rule.execution_delay = 60
+      rule.conditions = []
+      expect(rule).not_to be_valid
+      expect(rule.errors[:execution_delay]).to include('is not supported for rules triggered by an edit.')
+    end
+
+    it 'lets an inactivity wait filter on a mutable attribute, which a status episode cannot' do
+      rule.event_name = 'conversation_updated'
+      rule.execution_delay = 60
+      rule.execution_delay_trigger = 'inactivity'
+      rule.conditions = [{ 'attribute_key' => 'assignee_id', 'filter_operator' => 'is_present', 'values' => [], 'query_operator' => nil }]
+
+      expect(rule).to be_valid
+    end
+
+    it 'still refuses attribute_changed on an inactivity wait, which the fire-time re-check cannot answer' do
+      rule.event_name = 'conversation_updated'
+      rule.execution_delay = 60
+      rule.execution_delay_trigger = 'inactivity'
+      rule.conditions = [{ 'attribute_key' => 'status', 'filter_operator' => 'attribute_changed', 'values' => ['resolved'], 'query_operator' => nil }]
+
+      expect(rule).not_to be_valid
+      expect(rule.errors[:execution_delay]).to include('cannot be used with attribute_changed conditions.')
+    end
+
+    it 'rejects a trigger the scheduler has no episode for' do
+      rule.execution_delay = 60
+      rule.execution_delay_trigger = 'whenever'
+
+      expect(rule).not_to be_valid
+      expect(rule.errors[:execution_delay_trigger]).to be_present
+    end
+
+    it 'rejects a trigger without a wait to anchor' do
+      rule.event_name = 'conversation_updated'
+      rule.execution_delay = nil
+      rule.execution_delay_trigger = 'inactivity'
+
+      expect(rule).not_to be_valid
+      expect(rule.errors[:execution_delay_trigger]).to include('requires an execution delay.')
+    end
+
+    it 'rejects an inactivity trigger on a message event' do
+      rule.event_name = 'message_created'
+      rule.execution_delay = 60
+      rule.execution_delay_trigger = 'inactivity'
+
+      expect(rule).not_to be_valid
+      expect(rule.errors[:execution_delay_trigger]).to include('is only supported for conversation_updated rules.')
     end
 
     it 'allows a delayed conversation-level rule with only status conditions' do

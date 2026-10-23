@@ -11,6 +11,7 @@
   "definitions": {
     "protocol_version": { "type": "integer", "const": 1 },
     "timestamp_ms": { "type": "integer", "minimum": 0 },
+    "duration_ms": { "type": "integer", "minimum": 1 },
     "digits": { "type": "string", "pattern": "^[0-9]+$" },
     "message_id": { "type": "string", "minLength": 1, "maxLength": 128 },
 
@@ -117,6 +118,13 @@
         "voice_note": { "type": "boolean" },
         "size": { "type": ["integer", "null"], "minimum": 0 },
         "duration": { "type": ["integer", "null"], "minimum": 0 },
+        "width": { "type": ["integer", "null"], "minimum": 0,
+          "description": "picture width in pixels, for an image, a video or a sticker; both sides or neither" },
+        "height": { "type": ["integer", "null"], "minimum": 0,
+          "description": "picture height in pixels, for an image, a video or a sticker; both sides or neither" },
+        "waveform": { "type": ["array", "null"], "minItems": 64, "maxItems": 64,
+          "items": { "type": "integer", "minimum": 0, "maximum": 100 },
+          "description": "voice note amplitudes, exactly 64 samples of 0-100" },
         "thumbnail": { "type": ["string", "null"], "description": "data: URI, at most 32 KiB" },
         "ref": { "oneOf": [{ "$ref": "#/definitions/media_ref" }, { "type": "null" }] }
       },
@@ -206,7 +214,7 @@
       "type": "object",
       "properties": {
         "type": { "const": "unsupported" },
-        "reason": { "enum": ["unknown_type", "undecryptable", "protocol", "empty"] }
+        "reason": { "enum": ["unknown_type", "undecryptable", "unavailable", "masked", "protocol", "empty"] }
       },
       "required": ["type", "reason"],
       "additionalProperties": true
@@ -261,6 +269,7 @@
         "group": { "$ref": "#/definitions/address" },
         "subject": { "type": ["string", "null"] },
         "description": { "type": ["string", "null"] },
+        "topic_id": { "type": ["string", "null"] },
         "owner": { "oneOf": [{ "$ref": "#/definitions/party" }, { "type": "null" }] },
         "created_at": { "oneOf": [{ "$ref": "#/definitions/timestamp_ms" }, { "type": "null" }] },
         "participants": { "type": "array", "items": { "$ref": "#/definitions/group_participant" } },
@@ -281,8 +290,9 @@
       "enum": [
         "invalid_payload", "unsupported", "session_not_found", "not_connected", "not_paired",
         "owned_elsewhere", "quarantined", "client_outdated", "rate_limited", "expired", "timeout",
+        "not_attempted", "not_settled",
         "media_too_large", "media_unavailable", "recipient_not_on_whatsapp", "group_participant_not_allowed",
-        "wa_error", "internal"
+        "wa_error", "provider_unavailable", "internal"
       ]
     },
 
@@ -317,7 +327,7 @@
 
     "command_frame": {
       "type": "object",
-      "description": "One entry of wa:cmd:<sid> or wa:control. reply_to is the wa:reply:<id> list an RPC answer is pushed to.",
+      "description": "One entry of wa:cmd:<sid> or wa:control. reply_to is the wa:reply:<id> list an RPC answer is pushed to. deadline and max_runtime_ms are two different requests: deadline says do not start this after that moment, max_runtime_ms says do not let it run longer than that once started. A command carrying both gets whichever runs out first.",
       "properties": {
         "v": { "$ref": "#/definitions/protocol_version" },
         "id": { "type": "string", "minLength": 1 },
@@ -326,6 +336,7 @@
         "ts": { "$ref": "#/definitions/timestamp_ms" },
         "reply_to": { "type": ["string", "null"] },
         "deadline": { "oneOf": [{ "$ref": "#/definitions/timestamp_ms" }, { "type": "null" }] },
+        "max_runtime_ms": { "oneOf": [{ "$ref": "#/definitions/duration_ms" }, { "type": "null" }] },
         "idempotency_key": { "type": ["string", "null"] },
         "payload": { "type": "object" }
       },
@@ -340,7 +351,7 @@
         "v": { "$ref": "#/definitions/protocol_version" },
         "id": { "type": "string", "minLength": 1 },
         "ok": { "type": "boolean" },
-        "result": { "type": ["object", "null"] },
+        "result": { "type": ["object", "array", "null"] },
         "error": { "oneOf": [{ "$ref": "#/definitions/error" }, { "type": "null" }] }
       },
       "required": ["v", "id", "ok"],
@@ -358,6 +369,8 @@
             { "properties": { "type": { "const": "session.temporary_ban" }, "payload": { "$ref": "#/definitions/event_session_temporary_ban" } }, "required": ["type"] },
             { "properties": { "type": { "const": "session.client_outdated" }, "payload": { "type": "object" } }, "required": ["type"] },
             { "properties": { "type": { "const": "session.connect_failure" }, "payload": { "$ref": "#/definitions/event_session_connect_failure" } }, "required": ["type"] },
+            { "properties": { "type": { "const": "session.offline_sync_preview" }, "payload": { "$ref": "#/definitions/event_session_offline_sync_preview" } }, "required": ["type"] },
+            { "properties": { "type": { "const": "session.offline_sync_completed" }, "payload": { "$ref": "#/definitions/event_session_offline_sync_completed" } }, "required": ["type"] },
             { "properties": { "type": { "const": "pairing.qr" }, "payload": { "$ref": "#/definitions/event_pairing_qr" } }, "required": ["type"] },
             { "properties": { "type": { "const": "pairing.code" }, "payload": { "$ref": "#/definitions/event_pairing_code" } }, "required": ["type"] },
             { "properties": { "type": { "const": "pairing.success" }, "payload": { "$ref": "#/definitions/event_pairing_success" } }, "required": ["type"] },
@@ -379,11 +392,10 @@
             { "properties": { "type": { "const": "group.updated" }, "payload": { "$ref": "#/definitions/event_group_updated" } }, "required": ["type"] },
             { "properties": { "type": { "const": "group.picture_changed" }, "payload": { "$ref": "#/definitions/event_group_picture_changed" } }, "required": ["type"] },
             { "properties": { "type": { "const": "group.activity" }, "payload": { "$ref": "#/definitions/event_group_activity" } }, "required": ["type"] },
-            { "properties": { "type": { "const": "account.reachout_timelock" }, "payload": { "$ref": "#/definitions/event_account_reachout_timelock" } }, "required": ["type"] },
-            { "properties": { "type": { "const": "account.new_chat_cap" }, "payload": { "$ref": "#/definitions/event_account_new_chat_cap" } }, "required": ["type"] },
             { "properties": { "type": { "const": "call.offer" }, "payload": { "$ref": "#/definitions/event_call_offer" } }, "required": ["type"] },
             { "properties": { "type": { "const": "call.terminate" }, "payload": { "$ref": "#/definitions/event_call_terminate" } }, "required": ["type"] },
-            { "properties": { "type": { "const": "history.sync" }, "payload": { "type": "object" } }, "required": ["type"] },
+            { "properties": { "type": { "const": "call.answered" }, "payload": { "$ref": "#/definitions/event_call_answered" } }, "required": ["type"] },
+            { "properties": { "type": { "const": "history.sync" }, "payload": { "$ref": "#/definitions/event_history_sync" } }, "required": ["type"] },
             { "properties": { "type": { "const": "raw" }, "payload": { "$ref": "#/definitions/event_raw" } }, "required": ["type"] }
           ]
         }
@@ -401,6 +413,28 @@
         "ban": { "oneOf": [{ "$ref": "#/definitions/ban" }, { "type": "null" }] }
       },
       "required": ["state"],
+      "additionalProperties": true
+    },
+    "event_session_offline_sync_preview": {
+      "description": "The server is about to replay what this session missed while it was down. Counts are the server's own, sent before the events themselves, so a reader can say how much is coming instead of watching the queue move on its own. The messages arrive afterwards as ordinary message.received.",
+      "type": "object",
+      "properties": {
+        "messages": { "type": "integer", "minimum": 0 },
+        "receipts": { "type": "integer", "minimum": 0 },
+        "notifications": { "type": "integer", "minimum": 0 },
+        "app_data_changes": { "type": "integer", "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["total"],
+      "additionalProperties": true
+    },
+    "event_session_offline_sync_completed": {
+      "description": "The replay is over. What did not arrive by now is not coming, so this is where a reader stops waiting.",
+      "type": "object",
+      "properties": {
+        "count": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["count"],
       "additionalProperties": true
     },
     "event_session_logged_out": {
@@ -473,8 +507,35 @@
     },
     "event_pairing_passkey_confirmation": {
       "type": "object",
-      "properties": { "code": { "type": "string" } },
+      "properties": {
+        "request_id": { "type": "string" },
+        "code": { "type": "string" }
+      },
       "required": ["code"],
+      "additionalProperties": true
+    },
+    "event_history_sync": {
+      "type": "object",
+      "description": "a batch of history, discriminated by kind; the only kind is messages",
+      "properties": {
+        "kind": { "const": "messages" },
+        "progress": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+        "data": { "$ref": "#/definitions/history_messages" }
+      },
+      "required": ["kind", "data"],
+      "additionalProperties": true
+    },
+    "history_messages": {
+      "type": "object",
+      "description": "one slice of one chat's history, oldest first; a chat whose history is longer than a slice arrives in several",
+      "properties": {
+        "sync": { "enum": ["bootstrap", "recent", "full", "on_demand"], "description": "why the phone sent it: the dump a newly linked device receives, or the answer to history.request" },
+        "chat": { "$ref": "#/definitions/address" },
+        "name": { "type": ["string", "null"], "description": "the group's subject, when the phone sent one" },
+        "messages": { "type": "array", "items": { "$ref": "#/definitions/inbound_message" } },
+        "exhausted": { "type": "boolean", "description": "the phone has nothing older for this chat" }
+      },
+      "required": ["sync", "chat", "messages"],
       "additionalProperties": true
     },
     "event_message_received": {
@@ -515,6 +576,7 @@
         "chat": { "$ref": "#/definitions/address" },
         "sender": { "oneOf": [{ "$ref": "#/definitions/party" }, { "type": "null" }] },
         "message_id": { "$ref": "#/definitions/message_id" },
+        "message_author": { "oneOf": [{ "$ref": "#/definitions/party" }, { "type": "null" }] },
         "by": { "enum": ["contact", "self"] },
         "timestamp": { "$ref": "#/definitions/timestamp_ms" }
       },
@@ -540,7 +602,8 @@
       "properties": {
         "chat": { "$ref": "#/definitions/address" },
         "message_id": { "$ref": "#/definitions/message_id" },
-        "reason": { "type": "string" }
+        "reason": { "type": "string" },
+        "recoverable": { "type": "boolean" }
       },
       "required": ["message_id", "reason"],
       "additionalProperties": true
@@ -645,25 +708,14 @@
       "required": ["groups"],
       "additionalProperties": true
     },
-    "event_account_reachout_timelock": {
-      "type": "object",
-      "properties": { "reachout_time_lock": { "type": "object" } },
-      "required": ["reachout_time_lock"],
-      "additionalProperties": true
-    },
-    "event_account_new_chat_cap": {
-      "type": "object",
-      "properties": { "new_chat_cap": { "type": "object" } },
-      "required": ["new_chat_cap"],
-      "additionalProperties": true
-    },
     "event_call_offer": {
       "type": "object",
       "properties": {
         "call_id": { "type": "string" },
         "from": { "$ref": "#/definitions/party" },
         "video": { "type": "boolean" },
-        "timestamp": { "$ref": "#/definitions/timestamp_ms" }
+        "timestamp": { "$ref": "#/definitions/timestamp_ms" },
+        "sdp": { "type": "string", "description": "The connector's WebRTC offer, for the browser to answer with call.accept. Present only on a session that asked for calls.answer, for a 1:1 voice call." }
       },
       "required": ["call_id", "from"],
       "additionalProperties": true
@@ -676,6 +728,15 @@
         "reason": { "type": ["string", "null"] }
       },
       "required": ["call_id"],
+      "additionalProperties": true
+    },
+    "event_call_answered": {
+      "type": "object",
+      "properties": {
+        "call_id": { "type": "string" },
+        "sdp": { "type": "string", "description": "The connector's WebRTC answer to the browser's call.start offer." }
+      },
+      "required": ["call_id", "sdp"],
       "additionalProperties": true
     },
     "event_raw": {
@@ -731,7 +792,10 @@
             { "properties": { "type": { "const": "group.invite.get" }, "payload": { "$ref": "#/definitions/command_group_invite_get" } }, "required": ["type"] },
             { "properties": { "type": { "const": "group.join_requests.list" }, "payload": { "$ref": "#/definitions/command_group_target" } }, "required": ["type"] },
             { "properties": { "type": { "const": "group.join_requests.update" }, "payload": { "$ref": "#/definitions/command_group_join_requests_update" } }, "required": ["type"] },
-            { "properties": { "type": { "const": "call.reject" }, "payload": { "$ref": "#/definitions/command_call_reject" } }, "required": ["type"] }
+            { "properties": { "type": { "const": "call.reject" }, "payload": { "$ref": "#/definitions/command_call_reject" } }, "required": ["type"] },
+            { "properties": { "type": { "const": "call.accept" }, "payload": { "$ref": "#/definitions/command_call_accept" } }, "required": ["type"] },
+            { "properties": { "type": { "const": "call.start" }, "payload": { "$ref": "#/definitions/command_call_start" } }, "required": ["type"] },
+            { "properties": { "type": { "const": "call.terminate" }, "payload": { "$ref": "#/definitions/command_call_terminate" } }, "required": ["type"] }
           ]
         }
       ]
@@ -746,7 +810,7 @@
         "proxy": { "type": ["object", "null"], "properties": { "url": { "type": "string" } }, "additionalProperties": true },
         "groups": { "type": "boolean" },
         "history_sync": { "type": "boolean" },
-        "calls": { "type": "object", "properties": { "auto_reject": { "type": "boolean" } }, "additionalProperties": true }
+        "calls": { "type": "object", "properties": { "auto_reject": { "type": "boolean" }, "answer": { "type": "boolean" } }, "additionalProperties": true }
       },
       "required": ["pairing"],
       "additionalProperties": true
@@ -984,7 +1048,7 @@
       "type": "object",
       "properties": {
         "group": { "$ref": "#/definitions/address" },
-        "image": { "type": ["string", "null"], "description": "base64 JPEG; null removes the picture" }
+        "image": { "type": ["string", "null"], "description": "base64 JPEG; null or absent removes the picture" }
       },
       "required": ["group"],
       "additionalProperties": true
@@ -1025,6 +1089,41 @@
         "from": { "$ref": "#/definitions/address" }
       },
       "required": ["call_id", "from"],
+      "additionalProperties": true
+    },
+    "call_media_stream": {
+      "type": "object",
+      "description": "A media server that carries a call's voice instead of a browser: the connector dials this WebSocket and exchanges 16 kHz mono PCM with it in JSON text frames (start, answered, media, stop one way; media, clear, hangup the other).",
+      "properties": { "url": { "type": "string", "minLength": 1 } },
+      "required": ["url"],
+      "additionalProperties": true
+    },
+    "command_call_accept": {
+      "type": "object",
+      "properties": {
+        "call_id": { "type": "string" },
+        "sdp": { "type": "string", "description": "The browser's WebRTC answer to the sdp of the call.offer." },
+        "stream": { "$ref": "#/definitions/call_media_stream" }
+      },
+      "required": ["call_id"],
+      "anyOf": [{ "required": ["sdp"] }, { "required": ["stream"] }],
+      "additionalProperties": true
+    },
+    "command_call_start": {
+      "type": "object",
+      "properties": {
+        "to": { "$ref": "#/definitions/address" },
+        "sdp": { "type": "string", "description": "The browser's WebRTC offer for the call." }
+      },
+      "required": ["to", "sdp"],
+      "additionalProperties": true
+    },
+    "command_call_terminate": {
+      "type": "object",
+      "properties": {
+        "call_id": { "type": "string" }
+      },
+      "required": ["call_id"],
       "additionalProperties": true
     }
   }

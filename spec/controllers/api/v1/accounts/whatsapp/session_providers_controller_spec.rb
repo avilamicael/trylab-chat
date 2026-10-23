@@ -44,6 +44,14 @@ RSpec.describe 'WhatsApp Session Providers API', type: :request do
         expect(uazapi['pairing_modes']).to contain_exactly('qr', 'code')
       end
 
+      it 'tells the form which fields go behind the advanced options' do
+        advanced = payload.to_h { |p| [p['key'], p['fields'].select { |f| f['advanced'] }.pluck('name')] }
+
+        expect(advanced['native']).to contain_exactly('proxy_url', 'mark_as_read', 'presence_subscribe', 'history_sync')
+        expect(advanced['uazapi']).to contain_exactly('mark_as_read', 'presence_subscribe', 'history_sync')
+        expect(payload.flat_map { |p| p['fields'] }).to all(include('advanced' => be(true).or(be(false))))
+      end
+
       it 'tells the picker which providers are still in beta' do
         expect(payload.select { |p| p['beta'] }.pluck('key')).to contain_exactly('native', 'uazapi')
       end
@@ -56,13 +64,54 @@ RSpec.describe 'WhatsApp Session Providers API', type: :request do
         expect(payload.find { |p| p['key'] == 'uazapi' }['creatable']).to be(false)
       end
 
-      # The connector is what serves `native`, so an installation without one must not
-      # offer it however the account is configured.
-      it 'keeps native uncreatable while no connector is deployed' do
-        expect(payload.find { |p| p['key'] == 'native' }).to include('available' => false, 'creatable' => false)
+      # `native` answers to two gates set by different people: the deployment serves it
+      # unless it turned the connector off, and an account has it unless it was withdrawn.
+      describe 'the two gates on native' do
+        let(:native) { payload.find { |p| p['key'] == 'native' } }
+        let(:prefix) { "watest#{SecureRandom.hex(4)}:" }
+        let(:redis) { Redis.new(Redis::Config.app) }
 
-        with_modified_env WHATSAPP_CONNECTOR_ENABLED: 'true' do
-          expect(payload.find { |p| p['key'] == 'native' }).to include('available' => true, 'creatable' => true)
+        around do |example|
+          with_modified_env(WHATSAPP_CONNECTOR_REDIS_PREFIX: prefix) { example.run }
+          keys = redis.keys("#{prefix}*")
+          redis.del(*keys) if keys.any?
+        end
+
+        def connector_running
+          redis.hset("#{prefix}instance:one", 'protocol_min', '1', 'protocol_max', '1')
+          redis.sadd("#{prefix}instances", 'one')
+        end
+
+        it 'offers it to every account of an installation that did not turn it off' do
+          connector_running
+
+          with_modified_env WHATSAPP_CONNECTOR_ENABLED: nil do
+            expect(native).to include('available' => true, 'creatable' => true)
+          end
+        end
+
+        # On by default is not the same as started: the Docker image runs the connector next
+        # to Sidekiq, and an installation from source has nothing that does. An inbox created
+        # with nobody to pair it would never connect.
+        it 'keeps it uncreatable while no connector is running' do
+          with_modified_env WHATSAPP_CONNECTOR_ENABLED: nil do
+            expect(native).to include('available' => true, 'creatable' => false)
+          end
+        end
+
+        it 'keeps it uncreatable while the connector is turned off, whatever the account says' do
+          with_modified_env WHATSAPP_CONNECTOR_ENABLED: 'false' do
+            expect(native).to include('available' => false, 'creatable' => false)
+          end
+        end
+
+        it 'keeps it uncreatable for the account it was withdrawn from' do
+          connector_running
+          account.update!(whatsapp_native_disabled: true)
+
+          with_modified_env WHATSAPP_CONNECTOR_ENABLED: nil do
+            expect(native).to include('available' => true, 'creatable' => false)
+          end
         end
       end
 

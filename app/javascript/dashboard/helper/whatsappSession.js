@@ -32,12 +32,14 @@ export const CAPABILITIES = {
   CHECK_NUMBER: 'check_number',
   PROFILE_PICTURE: 'profile_picture',
   GROUPS: 'groups',
+  GROUP_MANAGEMENT: 'group_management',
   GROUP_ADMIN: 'group_admin',
   GROUP_INVITES: 'group_invites',
   GROUP_JOIN_REQUESTS: 'group_join_requests',
   ACCOUNT_LIMITS: 'account_limits',
   HISTORY_SYNC: 'history_sync',
   CALLS: 'calls',
+  VOICE_CALLS: 'voice_calls',
   MEDIA_DOWNLOAD: 'media_download',
 };
 

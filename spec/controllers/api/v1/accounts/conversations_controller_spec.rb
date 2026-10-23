@@ -35,6 +35,26 @@ RSpec.describe 'Conversations API', type: :request do
         expect(body[:data][:payload].first[:messages].first[:id]).to eq(message.id)
       end
 
+      # Regression (#781): there is no foreign key on assignee_id, so a user removed
+      # without its callbacks leaves the id behind. One such row took the whole list
+      # down with a 500; it renders as unassigned and the rest of the page with it.
+      it 'lists a conversation whose assignee no longer exists as unassigned' do
+        assigned = create(:conversation, account: account, inbox: conversation.inbox, assignee: agent)
+        conversation.update_column(:assignee_id, User.maximum(:id) + 1000) # rubocop:disable Rails/SkipsModelValidations
+
+        get "/api/v1/accounts/#{account.id}/conversations",
+            headers: agent.create_new_auth_token,
+            params: { assignee_type: 'all' },
+            as: :json
+
+        expect(response).to have_http_status(:success)
+        payload = JSON.parse(response.body, symbolize_names: true)[:data][:payload].index_by { |item| item[:id] }
+        expect(payload.keys).to contain_exactly(conversation.display_id, assigned.display_id)
+        expect(payload[conversation.display_id][:meta]).not_to include(:assignee, :assignee_type)
+        expect(payload[assigned.display_id][:meta][:assignee][:id]).to eq(agent.id)
+        expect(payload[assigned.display_id][:meta][:assignee_type]).to eq('User')
+      end
+
       # Regression: when the latest message is a private note, the seed is the
       # cursor for setActiveChat → fetchPreviousMessages(before: id). Filtering
       # private notes here would leave the trailing note out of the store on
@@ -494,6 +514,22 @@ RSpec.describe 'Conversations API', type: :request do
         expect(JSON.parse(response.body, symbolize_names: true)[:id]).to eq(conversation.display_id)
       end
     end
+
+    context 'when it is an authenticated bot' do
+      let(:agent_bot) { create(:agent_bot, account: account) }
+      let(:team) { create(:team, account: account) }
+
+      it 'shows a team-assigned conversation' do
+        conversation.update!(team: team)
+
+        get "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}",
+            headers: { api_access_token: agent_bot.access_token.token },
+            as: :json
+
+        expect(response).to have_http_status(:success)
+        expect(response.parsed_body.dig('meta', 'team', 'is_member')).to be(false)
+      end
+    end
   end
 
   describe 'PATCH /api/v1/accounts/{account.id}/conversations/:id' do
@@ -656,6 +692,32 @@ RSpec.describe 'Conversations API', type: :request do
           expect(response_data[:meta][:assignee][:name]).to eq(agent.name)
           expect(response_data[:meta][:team][:name]).to eq(team.name)
         end
+
+        it 'does not create a conversation with an assignee from another account' do
+          other_user = create(:user, account: create(:account))
+
+          expect do
+            post "/api/v1/accounts/#{account.id}/conversations",
+                 headers: agent.create_new_auth_token,
+                 params: { source_id: contact_inbox.source_id, assignee_id: other_user.id },
+                 as: :json
+          end.not_to change(Conversation, :count)
+
+          expect(response).to have_http_status(:unprocessable_entity)
+        end
+
+        it 'does not create a conversation with a team from another account' do
+          other_team = create(:team, account: create(:account))
+
+          expect do
+            post "/api/v1/accounts/#{account.id}/conversations",
+                 headers: agent.create_new_auth_token,
+                 params: { source_id: contact_inbox.source_id, team_id: other_team.id },
+                 as: :json
+          end.not_to change(Conversation, :count)
+
+          expect(response).to have_http_status(:unprocessable_entity)
+        end
       end
     end
 
@@ -752,7 +814,7 @@ RSpec.describe 'Conversations API', type: :request do
       end
 
       it 'does not self assign and clears the agent bot owner if admin changes the conversation status to open' do
-        conversation.update!(status: 'pending', assignee: nil, assignee_agent_bot: agent_bot)
+        conversation.update!(status: 'pending', assignee: nil, ai_assignee: agent_bot)
 
         post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/toggle_status",
              headers: administrator.create_new_auth_token,
@@ -761,7 +823,7 @@ RSpec.describe 'Conversations API', type: :request do
         expect(response).to have_http_status(:success)
         expect(conversation.reload.status).to eq('open')
         expect(conversation.reload.assignee_id).not_to eq(administrator.id)
-        expect(conversation.reload.assignee_agent_bot).to be_nil
+        expect(conversation.reload.ai_assignee).to be_nil
       end
 
       it 'toggles the conversation status to specific status when parameter is passed' do
@@ -867,6 +929,78 @@ RSpec.describe 'Conversations API', type: :request do
           .with(Events::Types::CONVERSATION_BOT_HANDOFF, kind_of(Time), conversation: pending_conversation, notifiable_assignee_change: false,
                                                                         changed_attributes: anything, performed_by: anything)
       end
+
+      it 'hands off a pending conversation when expected_status matches' do
+        create(:agent_bot_inbox, inbox: inbox, agent_bot: agent_bot)
+        allow(Rails.configuration.dispatcher).to receive(:dispatch)
+
+        post "/api/v1/accounts/#{account.id}/conversations/#{pending_conversation.display_id}/toggle_status",
+             headers: { api_access_token: agent_bot.access_token.token },
+             params: { status: 'open', expected_status: 'pending' },
+             as: :json
+
+        expect(response).to have_http_status(:success)
+        expect(pending_conversation.reload.status).to eq('open')
+        expect(Rails.configuration.dispatcher).to have_received(:dispatch)
+          .with(Events::Types::CONVERSATION_BOT_HANDOFF, kind_of(Time), hash_including(conversation: pending_conversation))
+      end
+
+      it 'leaves a conversation resolved meanwhile untouched and answers 409' do
+        create(:agent_bot_inbox, inbox: inbox, agent_bot: agent_bot)
+        pending_conversation.update!(status: 'resolved')
+
+        post "/api/v1/accounts/#{account.id}/conversations/#{pending_conversation.display_id}/toggle_status",
+             headers: { api_access_token: agent_bot.access_token.token },
+             params: { status: 'open', expected_status: 'pending' },
+             as: :json
+
+        expect(response).to have_http_status(:conflict)
+        expect(response.parsed_body['current_status']).to eq('resolved')
+        expect(pending_conversation.reload.status).to eq('resolved')
+      end
+
+      it 'answers 409 when the conversation is resolved after the request loaded it' do
+        create(:agent_bot_inbox, inbox: inbox, agent_bot: agent_bot)
+        # An agent's resolve committing between the request loading the conversation and the bot's toggle.
+        allow_any_instance_of(Api::V1::Accounts::ConversationsController) # rubocop:disable RSpec/AnyInstance
+          .to receive(:toggle_status_if_expected).and_wrap_original do |original|
+            Conversation.find(pending_conversation.id).update!(status: :resolved)
+            original.call
+          end
+
+        post "/api/v1/accounts/#{account.id}/conversations/#{pending_conversation.display_id}/toggle_status",
+             headers: { api_access_token: agent_bot.access_token.token },
+             params: { status: 'open', expected_status: 'pending' },
+             as: :json
+
+        expect(response).to have_http_status(:conflict)
+        expect(pending_conversation.reload.status).to eq('resolved')
+      end
+
+      it 'refuses an expected_status that is not a conversation status' do
+        create(:agent_bot_inbox, inbox: inbox, agent_bot: agent_bot)
+
+        post "/api/v1/accounts/#{account.id}/conversations/#{pending_conversation.display_id}/toggle_status",
+             headers: { api_access_token: agent_bot.access_token.token },
+             params: { status: 'open', expected_status: 'closed' },
+             as: :json
+
+        expect(response).to have_http_status(:unprocessable_entity)
+        expect(pending_conversation.reload.status).to eq('pending')
+      end
+
+      it 'refuses a blank expected_status instead of toggling unconditionally' do
+        create(:agent_bot_inbox, inbox: inbox, agent_bot: agent_bot)
+        pending_conversation.update!(status: 'resolved')
+
+        post "/api/v1/accounts/#{account.id}/conversations/#{pending_conversation.display_id}/toggle_status",
+             headers: { api_access_token: agent_bot.access_token.token },
+             params: { status: 'open', expected_status: '' },
+             as: :json
+
+        expect(response).to have_http_status(:unprocessable_entity)
+        expect(pending_conversation.reload.status).to eq('resolved')
+      end
     end
   end
 
@@ -892,7 +1026,7 @@ RSpec.describe 'Conversations API', type: :request do
         create(:inbox_member, user: agent, inbox: conversation.inbox)
       end
 
-      it 'toggles the conversation priority to nil if no value is passed' do
+      it 'updates the conversation priority' do
         expect(conversation.priority).to be_nil
 
         post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/toggle_priority",
@@ -904,10 +1038,8 @@ RSpec.describe 'Conversations API', type: :request do
         expect(conversation.reload.priority).to eq('low')
       end
 
-      it 'toggles the conversation priority' do
-        conversation.priority = 'low'
-        conversation.save!
-        expect(conversation.reload.priority).to eq('low')
+      it 'clears the conversation priority when priority is missing' do
+        conversation.update!(priority: 'low')
 
         post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/toggle_priority",
              headers: agent.create_new_auth_token,
@@ -915,6 +1047,32 @@ RSpec.describe 'Conversations API', type: :request do
 
         expect(response).to have_http_status(:success)
         expect(conversation.reload.priority).to be_nil
+      end
+
+      it 'clears the conversation priority when priority is nil' do
+        conversation.priority = 'low'
+        conversation.save!
+        expect(conversation.reload.priority).to eq('low')
+
+        post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/toggle_priority",
+             headers: agent.create_new_auth_token,
+             params: { priority: nil },
+             as: :json
+
+        expect(response).to have_http_status(:success)
+        expect(conversation.reload.priority).to be_nil
+      end
+
+      it 'returns unprocessable entity for invalid priority values' do
+        ['none', '', false].each do |invalid_priority|
+          post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/toggle_priority",
+               headers: agent.create_new_auth_token,
+               params: { priority: invalid_priority },
+               as: :json
+
+          expect(response).to have_http_status(:unprocessable_entity)
+          expect(response.parsed_body['error']).to include('priority')
+        end
       end
     end
 
@@ -1238,6 +1396,218 @@ RSpec.describe 'Conversations API', type: :request do
 
         expect(response).to have_http_status(:success)
         expect(Rails.configuration.dispatcher).not_to have_received(:dispatch)
+      end
+    end
+  end
+
+  describe 'POST /api/v1/accounts/{account.id}/conversations/:id/read_receipt' do
+    let(:inbox) { create(:inbox, account: account) }
+    let(:conversation) { create(:conversation, account: account, inbox: inbox) }
+    let(:agent_bot) { create(:agent_bot, account: account) }
+
+    before { create(:agent_bot_inbox, inbox: inbox, agent_bot: agent_bot) }
+
+    context 'when it is an unauthenticated user' do
+      it 'returns unauthorized' do
+        post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt"
+
+        expect(response).to have_http_status(:unauthorized)
+      end
+    end
+
+    context 'when it is an agent bot' do
+      let!(:first_message) { create(:message, account: account, inbox: inbox, conversation: conversation, message_type: :incoming) }
+      let!(:last_message) { create(:message, account: account, inbox: inbox, conversation: conversation, message_type: :incoming) }
+
+      before { allow(Rails.configuration.dispatcher).to receive(:dispatch) }
+
+      it 'dispatches messages.read for every unacknowledged incoming message' do
+        post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+             headers: { api_access_token: agent_bot.access_token.token },
+             as: :json
+
+        expect(response).to have_http_status(:success)
+        expect(Rails.configuration.dispatcher)
+          .to have_received(:dispatch)
+          .with(Events::Types::MESSAGES_READ, kind_of(Time), conversation: conversation,
+                                                             message_ids: [first_message.id, last_message.id])
+      end
+
+      it 'leaves out the messages the provider has already echoed a receipt for' do
+        first_message.update!(status: :read)
+
+        post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+             headers: { api_access_token: agent_bot.access_token.token },
+             as: :json
+
+        expect(response).to have_http_status(:success)
+        expect(Rails.configuration.dispatcher)
+          .to have_received(:dispatch)
+          .with(Events::Types::MESSAGES_READ, kind_of(Time), conversation: conversation, message_ids: [last_message.id])
+      end
+
+      it 'keeps only the newest of a backlog larger than the cap' do
+        stub_const('Api::V1::Accounts::ConversationsController::READ_RECEIPT_BATCH_SIZE', 1)
+
+        post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+             headers: { api_access_token: agent_bot.access_token.token },
+             as: :json
+
+        expect(response).to have_http_status(:success)
+        expect(Rails.configuration.dispatcher)
+          .to have_received(:dispatch)
+          .with(Events::Types::MESSAGES_READ, kind_of(Time), conversation: conversation, message_ids: [last_message.id])
+      end
+
+      # The window is over the thread, not over its unread messages. Anchored to the unread ones
+      # instead, the echo that marks this call's batch read hands the next call the batch before
+      # it, and a bot answering every message pages backwards through the whole history.
+      it 'never reaches past the window once the newest messages are acknowledged' do
+        stub_const('Api::V1::Accounts::ConversationsController::READ_RECEIPT_BATCH_SIZE', 1)
+        last_message.update!(status: :read)
+
+        post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+             headers: { api_access_token: agent_bot.access_token.token },
+             as: :json
+
+        expect(response).to have_http_status(:success)
+        expect(Rails.configuration.dispatcher).not_to have_received(:dispatch).with(Events::Types::MESSAGES_READ, any_args)
+      end
+
+      it 'dispatches messages.read for the message ids it was given' do
+        post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+             params: { message_ids: [first_message.id] },
+             headers: { api_access_token: agent_bot.access_token.token },
+             as: :json
+
+        expect(response).to have_http_status(:success)
+        expect(Rails.configuration.dispatcher)
+          .to have_received(:dispatch)
+          .with(Events::Types::MESSAGES_READ, kind_of(Time), conversation: conversation, message_ids: [first_message.id])
+      end
+
+      # An empty list is a caller saying it processed nothing, not a caller saying nothing.
+      # Read as the latter it would acknowledge the whole window on its own initiative.
+      it 'sends no receipt when the caller names an empty list' do
+        post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+             params: { message_ids: [] },
+             headers: { api_access_token: agent_bot.access_token.token },
+             as: :json
+
+        expect(response).to have_http_status(:success)
+        expect(Rails.configuration.dispatcher).not_to have_received(:dispatch).with(Events::Types::MESSAGES_READ, any_args)
+      end
+
+      it 'ignores message ids belonging to another conversation' do
+        other_message = create(:message, account: account, message_type: :incoming)
+
+        post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+             params: { message_ids: [other_message.id] },
+             headers: { api_access_token: agent_bot.access_token.token },
+             as: :json
+
+        expect(response).to have_http_status(:success)
+        expect(Rails.configuration.dispatcher).not_to have_received(:dispatch).with(Events::Types::MESSAGES_READ, any_args)
+      end
+
+      it 'leaves the dashboard read state untouched' do
+        expect do
+          post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+               headers: { api_access_token: agent_bot.access_token.token },
+               as: :json
+        end.to not_change { conversation.reload.agent_last_seen_at }
+          .and(not_change { conversation.reload.assignee_last_seen_at })
+      end
+
+      # An imported row carries WhatsApp's own timestamp, which has second precision, so a
+      # burst inside one second ties. Ordered by time alone the window is free to land on a
+      # different subset of the tied rows each call, which walks past the cap over time.
+      it 'picks the same window when the timestamps tie' do
+        stub_const('Api::V1::Accounts::ConversationsController::READ_RECEIPT_BATCH_SIZE', 2)
+        tied = Time.zone.parse('2026-01-01 10:00:00')
+        [first_message, last_message].each { |m| m.update!(created_at: tied) }
+        extra = create(:message, account: account, inbox: inbox, conversation: conversation, message_type: :incoming,
+                                 created_at: tied)
+
+        dispatched = []
+        allow(Rails.configuration.dispatcher).to receive(:dispatch) do |event, _time, payload|
+          dispatched << payload[:message_ids] if event == Events::Types::MESSAGES_READ
+        end
+
+        3.times do
+          post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+               headers: { api_access_token: agent_bot.access_token.token },
+               as: :json
+        end
+
+        expect(dispatched).to eq(Array.new(3) { [last_message.id, extra.id] })
+      end
+
+      it 'refuses a batch larger than the cap' do
+        post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+             params: { message_ids: (1..51).to_a },
+             headers: { api_access_token: agent_bot.access_token.token },
+             as: :json
+
+        expect(response).to have_http_status(:unprocessable_entity)
+        expect(Rails.configuration.dispatcher).not_to have_received(:dispatch).with(Events::Types::MESSAGES_READ, any_args)
+      end
+
+      it 'denies a bot whose inbox association was switched off' do
+        inactive_bot = create(:agent_bot, account: account)
+        create(:agent_bot_inbox, inbox: inbox, agent_bot: inactive_bot, status: :inactive)
+
+        post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+             headers: { api_access_token: inactive_bot.access_token.token },
+             as: :json
+
+        expect(response).to have_http_status(:unauthorized)
+        expect(Rails.configuration.dispatcher).not_to have_received(:dispatch).with(Events::Types::MESSAGES_READ, any_args)
+      end
+
+      it 'denies a bot that serves no inbox on the conversation' do
+        other_bot = create(:agent_bot, account: account)
+
+        post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+             headers: { api_access_token: other_bot.access_token.token },
+             as: :json
+
+        expect(response).to have_http_status(:unauthorized)
+        expect(response.parsed_body['error']).to eq('You are not authorized to do this action')
+        expect(Rails.configuration.dispatcher).not_to have_received(:dispatch).with(Events::Types::MESSAGES_READ, any_args)
+      end
+    end
+
+    context 'when it is an authenticated user' do
+      let(:agent) { create(:user, account: account, role: :agent) }
+
+      before do
+        create(:inbox_member, user: agent, inbox: inbox)
+        allow(Rails.configuration.dispatcher).to receive(:dispatch)
+      end
+
+      it 'dispatches messages.read without touching the last seen timestamps' do
+        message = create(:message, account: account, inbox: inbox, conversation: conversation, message_type: :incoming)
+
+        expect do
+          post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+               headers: agent.create_new_auth_token,
+               as: :json
+        end.to(not_change { conversation.reload.agent_last_seen_at })
+
+        expect(response).to have_http_status(:success)
+        expect(Rails.configuration.dispatcher)
+          .to have_received(:dispatch)
+          .with(Events::Types::MESSAGES_READ, kind_of(Time), conversation: conversation, message_ids: [message.id])
+      end
+
+      it 'does not dispatch when the conversation has no incoming message' do
+        post "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/read_receipt",
+             headers: agent.create_new_auth_token,
+             as: :json
+
+        expect(response).to have_http_status(:success)
+        expect(Rails.configuration.dispatcher).not_to have_received(:dispatch).with(Events::Types::MESSAGES_READ, any_args)
       end
     end
   end
@@ -1671,6 +2041,83 @@ RSpec.describe 'Conversations API', type: :request do
              headers: agent.create_new_auth_token, as: :json
 
         expect(response).to have_http_status(:unprocessable_entity)
+      end
+    end
+  end
+
+  # A number with no WhatsApp account takes the server's single check and then reaches nobody,
+  # so a conversation started against one has to say so (fazer-ai/chatwoot#877).
+  describe 'WhatsApp number with no account' do
+    let(:channel) do
+      create(:channel_whatsapp, account: account, provider: 'baileys', validate_provider_config: false, sync_templates: false,
+                                provider_connection: { 'connection' => 'open' })
+    end
+    let(:agent) { create(:user, account: account, role: :agent) }
+    let(:contact) { create(:contact, account: account, phone_number: '+558588246590') }
+
+    before { create(:inbox_member, user: agent, inbox: channel.inbox) }
+
+    it 'flags the conversation an agent starts against a number WhatsApp does not know' do
+      allow_any_instance_of(Channel::Whatsapp).to receive(:on_whatsapp) # rubocop:disable RSpec/AnyInstance
+        .and_return({ 'jid' => '558588246590@s.whatsapp.net', 'exists' => false })
+
+      freeze_time do
+        post "/api/v1/accounts/#{account.id}/conversations",
+             params: { inbox_id: channel.inbox.id, contact_id: contact.id, source_id: '558588246590', message: { content: 'Boa tarde' } },
+             headers: agent.create_new_auth_token, as: :json
+
+        expect(response).to have_http_status(:success)
+        expect(response.parsed_body['whatsapp_missing_checked_at']).to eq(Time.current.to_i)
+      end
+    end
+
+    it 'leaves the field empty when WhatsApp knows the number' do
+      allow_any_instance_of(Channel::Whatsapp).to receive(:on_whatsapp) # rubocop:disable RSpec/AnyInstance
+        .and_return({ 'jid' => '558588246590@s.whatsapp.net', 'exists' => true })
+
+      post "/api/v1/accounts/#{account.id}/conversations",
+           params: { inbox_id: channel.inbox.id, contact_id: contact.id, source_id: '558588246590', message: { content: 'Boa tarde' } },
+           headers: agent.create_new_auth_token, as: :json
+
+      expect(response).to have_http_status(:success)
+      expect(response.parsed_body).to include('whatsapp_missing_checked_at' => nil)
+    end
+
+    describe 'POST /api/v1/accounts/{account.id}/conversations/:id/recheck_whatsapp_number' do
+      let(:contact_inbox) { create(:contact_inbox, contact: contact, inbox: channel.inbox, source_id: '558588246590') }
+      let(:conversation) { create(:conversation, account: account, inbox: channel.inbox, contact: contact, contact_inbox: contact_inbox) }
+      let(:url) { "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/recheck_whatsapp_number" }
+
+      it 'returns unauthorized to an agent outside the inbox' do
+        outsider = create(:user, account: account, role: :agent)
+        contact_inbox.update!(whatsapp_missing_checked_at: 2.days.ago)
+
+        expect do
+          post url, headers: outsider.create_new_auth_token, as: :json
+        end.not_to have_enqueued_job(Whatsapp::NumberRecheckJob)
+
+        expect(response).to have_http_status(:unauthorized)
+      end
+
+      it 'asks again once the flag is older than the recheck window' do
+        contact_inbox.update!(whatsapp_missing_checked_at: 2.days.ago)
+
+        expect do
+          post url, headers: agent.create_new_auth_token, as: :json
+        end.to have_enqueued_job(Whatsapp::NumberRecheckJob).with(conversation)
+
+        expect(response).to have_http_status(:accepted)
+      end
+
+      # Every open of a flagged conversation calls this; within the window it must cost nothing.
+      it 'does not ask again inside the recheck window' do
+        contact_inbox.update!(whatsapp_missing_checked_at: 10.minutes.ago)
+
+        expect do
+          post url, headers: agent.create_new_auth_token, as: :json
+        end.not_to have_enqueued_job(Whatsapp::NumberRecheckJob)
+
+        expect(response).to have_http_status(:accepted)
       end
     end
   end

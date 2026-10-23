@@ -38,6 +38,37 @@ describe Webhooks::ErrorHandler do
       expect(activity_message.content).to eq(agent_bot_error_content)
     end
 
+    # A bot that is still the assignee keeps the conversation out of `unassigned` and out of
+    # auto-assignment, so an `open` that leaves it there is a conversation nobody sees.
+    it 'hands a bot-owned conversation to the human queue' do
+      agent_bot = create(:agent_bot, account: account)
+      pending_conversation.update!(ai_assignee: agent_bot, waiting_since: nil)
+      allow(Rails.configuration.dispatcher).to receive(:dispatch).and_call_original
+      payload = { event: 'message_created', id: pending_message.id }
+
+      described_class.perform(payload, webhook_type, error)
+
+      expect(Conversation.unassigned.open).to include(pending_conversation)
+      expect(pending_conversation.reload.waiting_since).to be_present
+      expect(Rails.configuration.dispatcher).to have_received(:dispatch)
+        .with(Conversation::CONVERSATION_BOT_HANDOFF, anything, hash_including(conversation: pending_conversation))
+    end
+
+    # Two messages in a row exhaust their ladders milliseconds apart, and both handlers read the
+    # conversation as pending before either one writes.
+    it 'hands off once when a second exhausted delivery read the conversation before the first' do
+      pending_conversation.update!(ai_assignee: create(:agent_bot, account: account))
+      stale_message = Message.find(pending_message.id)
+      stale_message.conversation.status
+      payload = { event: 'message_created', id: pending_message.id }
+
+      described_class.perform(payload, webhook_type, error)
+      allow(Message).to receive(:find_by).with(id: pending_message.id).and_return(stale_message)
+      described_class.perform(payload, webhook_type, error)
+
+      expect(Conversations::ActivityMessageJob).to have_been_enqueued.once
+    end
+
     it 'does not change conversation status or enqueue activity when conversation is not pending' do
       payload = { event: 'message_created', id: message.id }
 
@@ -70,6 +101,20 @@ describe Webhooks::ErrorHandler do
       activity_message = pending_conversation.reload.messages.order(:created_at).last
       expect(activity_message.message_type).to eq('activity')
       expect(activity_message.content).to eq(agent_bot_error_content)
+    end
+  end
+
+  context 'when webhook type is agent_bot_observer_webhook' do
+    let!(:pending_conversation) { create(:conversation, inbox: inbox, status: :pending, account: account) }
+    let!(:pending_message) { create(:message, account: account, inbox: inbox, conversation: pending_conversation) }
+
+    it 'leaves a pending conversation with its responder' do
+      payload = { event: 'message_created', id: pending_message.id }
+
+      described_class.perform(payload, :agent_bot_observer_webhook, error)
+
+      expect(pending_conversation.reload.status).to eq('pending')
+      expect(Conversations::ActivityMessageJob).not_to have_been_enqueued
     end
   end
 

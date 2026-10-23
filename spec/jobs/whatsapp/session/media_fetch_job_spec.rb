@@ -16,6 +16,30 @@ RSpec.describe Whatsapp::Session::MediaFetchJob do
 
   before { allow(Whatsapp::Session::Registry).to receive(:backend_for).and_return(backend) }
 
+  it 'turns an imported placeholder back into the file once its bytes arrive' do
+    message.update!(content_attributes: { 'is_unsupported' => true, 'history_media' => true, 'imported' => true })
+
+    described_class.perform_now(message, media.to_h)
+
+    message.reload
+    expect(message.attachments.first).to have_attributes(file_type: 'image')
+    expect(message.content_attributes).not_to include('is_unsupported', 'history_media')
+    expect(message.content_attributes['imported']).to be(true)
+  end
+
+  # The provider has just said these bytes are not coming, so a later delivery of the same
+  # message must not ask again.
+  it 'stops an imported placeholder waiting once the provider gives up on its bytes' do
+    message.update!(content_attributes: { 'is_unsupported' => true, 'history_media' => true })
+    allow(backend).to receive(:download_media).and_raise(Whatsapp::Session::Errors::MediaUnavailable, 'gone')
+
+    described_class.perform_now(message, media.to_h)
+
+    expect(message.reload.content_attributes).to include('is_unsupported' => true)
+    expect(message.content_attributes).not_to include('history_media')
+    expect(Whatsapp::Session::Inbound::MessageAttributes.given_up?(message)).to be(true)
+  end
+
   it 'attaches the bytes it downloaded' do
     described_class.perform_now(message, media.to_h)
 
@@ -26,13 +50,13 @@ RSpec.describe Whatsapp::Session::MediaFetchJob do
   # one, so a chat rebuilt from the contact addresses a refresh to a chat the message
   # does not live in, and the provider answers that it cannot find it.
   it 'asks with the chat the event carried, not one rebuilt from the contact' do
-    conversation.contact.update!(identifier: '167392323834034@lid')
-    chat = model::Address.phone('553499503261')
+    conversation.contact.update!(identifier: '100000000000001@lid')
+    chat = model::Address.phone('553499990001')
 
     described_class.perform_now(message, media.to_h, chat.to_h)
 
     command = backend.commands.last
-    expect(command.chat.to_jid).to eq('553499503261@s.whatsapp.net')
+    expect(command.chat.to_jid).to eq('553499990001@s.whatsapp.net')
     expect(command.message_id).to eq('3EB0AAAA0001')
   end
 
@@ -67,6 +91,31 @@ RSpec.describe Whatsapp::Session::MediaFetchJob do
     described_class.perform_now(message, media.to_h)
 
     expect(message.reload.attachments.first).to have_attributes(file_type: 'image')
+  end
+
+  # A file whose bytes never came with the message has no ref to carry, and the provider
+  # is asked by message id alone. Refusing it for having no ref -- which is what reading
+  # `ref&.served_by?` as false did -- is refusing exactly the fetch this exists for.
+  context 'when the message never had a reference to its file' do
+    let(:media) { model::Content::Media.new(kind: 'image', mime: 'image/jpeg', filename: 'foto.jpg') }
+
+    it 'asks the provider by message id and attaches what comes back' do
+      described_class.perform_now(message, media.to_h)
+
+      expect(backend.commands.last).to have_attributes(message_id: '3EB0AAAA0001', ref: nil)
+      expect(message.reload.attachments.first).to have_attributes(file_type: 'image')
+    end
+
+    # The inbox left the session layer while this sat in the queue, which the first half
+    # of the refusal still catches: no ref does not mean no guard.
+    it 'still gives up when the inbox has left the session layer' do
+      channel.update_columns(provider: 'whatsapp_cloud') # rubocop:disable Rails/SkipsModelValidations
+
+      described_class.perform_now(message, media.to_h)
+
+      expect(message.reload.content_attributes['is_unsupported']).to be(true)
+      expect(backend.commands).to be_empty
+    end
   end
 
   # A native inbox whose config is broken is a deployment bug, not media that is gone:
