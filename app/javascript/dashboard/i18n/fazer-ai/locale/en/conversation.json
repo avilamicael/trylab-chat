@@ -23,11 +23,16 @@
       "TITLE": "Conversation already assigned",
       "DESCRIPTION": "{agentName} is already handling this conversation. Ask them to release it, or ask an administrator to reassign it.",
       "DESCRIPTION_UNKNOWN_AGENT": "Another agent is already handling this conversation. Ask them to release it, or ask an administrator to reassign it.",
-      "CONFIRM": "Got it"
+      "CONFIRM": "Got it",
+      "OUTSIDE_WORKING_HOURS": {
+        "TITLE": "Inbox outside business hours",
+        "DESCRIPTION": "Conversations in this inbox can only be assigned during its business hours. Try again once it opens, or ask an administrator."
+      }
     },
     "CHANGE_TEAM_FAILED": "Team change failed",
     "MESSAGE_DELETED_BY_CONTACT": "Deleted by the contact",
     "MASKED_MESSAGE_WHATSAPP": "WhatsApp does not deliver verification codes to linked devices. This message can only be read on the paired phone.",
+    "VIEW_ONCE_MESSAGE_WHATSAPP": "WhatsApp does not deliver view-once messages to linked devices. This message can only be opened on the paired phone.",
     "WHATSAPP": "WhatsApp",
     "CONTEXT_MENU": {
       "EDIT": {
@@ -92,6 +97,7 @@
       "BUTTON": "Load older messages",
       "HELP": "Asks the phone for what came before. It has to be awake to answer, and it stays quiet once it has already sent this stretch.",
       "REQUESTED": "Asked the phone for older messages. They appear here as it sends them.",
+      "REQUESTED_BY_DATE": "Asked the phone for older messages. Each one goes to the conversation from the date it was sent, so look for them in this contact's previous conversations.",
       "ERROR": "Could not ask for older messages. Try again in a moment.",
       "EXHAUSTED": "There is nothing older here. The rest of this conversation is only on the phone."
     },
@@ -105,10 +111,37 @@
         }
       }
     },
-    "HEADER": {
-      "WHATSAPP_CALL_GROUP_UNSUPPORTED": "WhatsApp calls cannot be placed to a group"
+    "WHATSAPP_NUMBER_MISSING_BANNER": "This number had no WhatsApp when checked on {date}. Messages sent to it are not delivered.",
+    "HISTORY_MEDIA": {
+      "PENDING": "This file from the imported history has not been downloaded yet.",
+      "DOWNLOAD": "Download file",
+      "REQUESTED": "Download requested. The file will show up here when it arrives.",
+      "ERROR": "Could not request the download. Try again.",
+      "UNAVAILABLE": "This file is no longer available on WhatsApp.",
+      "DOWNLOAD_ALL": "Download history files",
+      "DOWNLOAD_ALL_REQUESTED": "Downloading the history files of this conversation. They will show up as they arrive.",
+      "DOWNLOAD_ALL_ERROR": "Could not request the history files. Try again."
     },
-    "WHATSAPP_NUMBER_MISSING_BANNER": "This number had no WhatsApp when checked on {date}. Messages sent to it are not delivered."
+    "CATALOG": {
+      "PRODUCT_LABEL": "Catalog product",
+      "PRODUCT_UNREADABLE": "Message with a catalog product. See it on WhatsApp.",
+      "VIEW": "View",
+      "ORDER_LABEL": "Order",
+      "ITEM_COUNT": "{count} item | {count} items",
+      "ESTIMATED_TOTAL": "{total} (estimated total)",
+      "VIEW_ORDER": "View order",
+      "HIDE_ORDER": "Hide items",
+      "QUANTITY": "Quantity: {quantity}",
+      "QUANTITY_PRICE": "Quantity: {quantity} · {price}"
+    },
+    "RICH": {
+      "VIEW_OPTIONS": "View options"
+    },
+    "GROUP_SEND_AS": {
+      "LABEL": "Send as",
+      "DISCONNECTED": "{inboxName} (disconnected)",
+      "SENT_VIA": "Sent via {inboxName}"
+    }
   },
   "CONVERSATION_SIDEBAR": {
     "ACCORDION": {

@@ -1,6 +1,8 @@
 require 'rails_helper'
 
 describe Whatsapp::Baileys::HistoryImporter do
+  include_context 'with groups owned by the inbox that sees them first'
+
   let!(:whatsapp_channel) do
     create(:channel_whatsapp,
            provider: 'baileys',
@@ -69,6 +71,35 @@ describe Whatsapp::Baileys::HistoryImporter do
     # A first pairing has no coverage at all, so the whole pile is archive. With nobody
     # having asked, that means nothing is written: the privacy protection the outright
     # refusal used to provide.
+    # By date, not into the newest thread: the dashboard walks a contact's threads in the
+    # order they were opened, so each message goes to the one that was current then.
+    it 'files each archived message in the thread that was current when it was sent' do
+      import([raw_message('FIRST', sent_at: 20.days.ago)], watermark: watermark)
+      first = inbox.messages.find_by(source_id: 'FIRST').conversation
+      later = create(:conversation, inbox: inbox, account: inbox.account, contact: first.contact,
+                                    contact_inbox: first.contact_inbox, created_at: 5.days.ago)
+
+      import([raw_message('BEFORE', sent_at: 10.days.ago), raw_message('AFTER', sent_at: 4.days.ago)], watermark: 1.day.ago)
+
+      expect(inbox.messages.find_by(source_id: 'BEFORE').conversation).to eq(first)
+      expect(inbox.messages.find_by(source_id: 'AFTER').conversation).to eq(later)
+    end
+
+    # Filed by its own date the reaction would go to the later thread, where nothing finds
+    # the message it annotates and the thread never shows it.
+    it 'files an archived reaction with the message it reacts to' do
+      import([raw_message('FIRST', sent_at: 20.days.ago)], watermark: watermark)
+      first = inbox.messages.find_by(source_id: 'FIRST').conversation
+      create(:conversation, inbox: inbox, account: inbox.account, contact: first.contact, contact_inbox: first.contact_inbox,
+                            created_at: 5.days.ago)
+      reaction = { reactionMessage: { key: { id: 'TARGET', remoteJid: jid, fromMe: false }, text: '👍' } }
+
+      import([raw_message('TARGET', sent_at: 10.days.ago), raw_message('LIKE', sent_at: 4.days.ago, message: reaction)],
+             watermark: 1.day.ago)
+
+      expect(inbox.messages.find_by(source_id: 'LIKE').conversation).to eq(first)
+    end
+
     it 'writes nothing from a pile nobody asked for' do
       import([raw_message('OLD', sent_at: 10.days.ago)], watermark: nil, requested: false)
 
@@ -211,6 +242,13 @@ describe Whatsapp::Baileys::HistoryImporter do
       expect(conversation.last_activity_at).to be_within(2.seconds).of(9.days.ago)
     end
 
+    it 'sets the last-message clock to the newest message it imported' do
+      import([raw_message('A', sent_at: 10.days.ago), raw_message('B', sent_at: 9.days.ago)], watermark: 11.days.ago)
+
+      conversation = inbox.messages.find_by(source_id: 'B').conversation
+      expect(conversation.reload.last_message_at).to be_within(2.seconds).of(9.days.ago)
+    end
+
     # A thread this run opened is born stamped "waiting since now", which is wrong about a
     # message from last week.
     it 'dates the queue clock from the oldest unanswered message' do
@@ -283,6 +321,17 @@ describe Whatsapp::Baileys::HistoryImporter do
 
       expect(inbox.messages.find_by(source_id: 'A').conversation_id).to eq(conversation.id)
       expect(conversation.reload.last_activity_at).to be_within(2.seconds).of(1.hour.ago)
+    end
+
+    it 'never drags the last-message clock of an existing thread backwards' do
+      contact = create(:contact, account: inbox.account, phone_number: "+#{phone}", identifier: "#{lid}@lid")
+      create(:contact_inbox, inbox: inbox, contact: contact, source_id: lid)
+      conversation = create(:conversation, inbox: inbox, account: inbox.account, contact: contact)
+      conversation.update_columns(last_message_at: 1.hour.ago) # rubocop:disable Rails/SkipsModelValidations
+
+      import([raw_message('A', sent_at: 10.days.ago)], watermark: 3.days.ago)
+
+      expect(conversation.reload.last_message_at).to be_within(2.seconds).of(1.hour.ago)
     end
   end
 

@@ -63,8 +63,10 @@ class Whatsapp::Session::Inbound::HistoryImporter
     # against the same boundary, or the first imported message would move the line the
     # rest of its own batch is measured against.
     watermark = @watermark.equal?(UNREAD) ? inbound::Coverage.watermark(inbox) : @watermark
-    Import::SilentWrite.wrap do
-      batches.each_value { |batch| import_chat(batch, watermark) }
+    Whatsapp::Session::HistoryMediaJob.holding(inbox) do
+      Import::SilentWrite.wrap do
+        batches.each_value { |batch| import_chat(batch, watermark) }
+      end
     end
     # After the messages, so a slice that is both the last of a chat and the first this
     # inbox sees of it marks the thread its own messages just opened.
@@ -125,9 +127,15 @@ class Whatsapp::Session::Inbound::HistoryImporter
   # hundred and forty seven messages one instance sent were second copies of an id already
   # in the same dump. They happened to fall in different batches there, where the stored
   # row catches them, but nothing promises that.
+  #
+  # A row already stored may be one whose file was never queued: a retry of a batch that
+  # failed between writing it and tracking it skips it here, so it is tracked again (track
+  # only queues what is still pending and inside the window).
   def unstored(ordered)
     ordered = ordered.uniq(&:id)
-    stored = inbox.messages.where(source_id: ordered.map(&:id)).pluck(:source_id).to_set
+    rows = inbox.messages.where(source_id: ordered.map(&:id))
+    rows.where.missing(:attachments).find_each { |row| Whatsapp::Session::HistoryMedia.track(row) }
+    stored = rows.pluck(:source_id).to_set
     ordered.reject { |message| stored.include?(message.id) }
   end
 
@@ -143,8 +151,18 @@ class Whatsapp::Session::Inbound::HistoryImporter
     run = fileable(run, contact_inbox)
     return [] if run.empty?
 
-    conversation = track(conversation_for(contact_inbox, run.first, archived))
-    run.filter_map { |message| write(conversation, contact_inbox.contact, message) }
+    slices(contact_inbox, run, archived).flat_map do |conversation, slice|
+      track(conversation)
+      slice.filter_map { |message| write(conversation, contact_inbox.contact, message) }
+    end
+  end
+
+  # A gap is one slice, in the thread the reopen policy picks; an archive is filed by date
+  # and can span several threads.
+  def slices(contact_inbox, run, archived)
+    return [[conversation_for(contact_inbox, run.first, archived), run]] unless archived
+
+    inbound::ConversationFinder.archive_slices(inbox: inbox, contact_inbox: contact_inbox, messages: run, &:sent_at)
   end
 
   # The message in the run that says the most about who the chat belongs to: an incoming
@@ -174,6 +192,17 @@ class Whatsapp::Session::Inbound::HistoryImporter
   # is a query a group batch pays and a 1:1 batch does not.
   def import_group(message, archived)
     resolver = inbound::GroupResolver.new(inbox: inbox, group: message.chat, sender: message.sender, subject: subject_for(message.chat))
+    # Only a group this inbox owns (Whatsapp::Groups::Admission). A hidden group's history
+    # is not filed anywhere, and another member's history of a group someone else owns is
+    # the owner's to import: two phones' archives of one thread would interleave.
+    admission = resolver.admission
+    admission.record_activity!(at: message.sent_at)
+    return unless admission.filed?
+    return if admission.relayed?
+    # What the group sent while it was hidden is not kept, whenever an import brings it.
+    return unless admission.admits_history_at?(message.sent_at)
+    return if admission.filed_in_retired_thread?(message.id)
+
     group = resolver.perform
     conversation = track(resolver.conversation_for(group.group_contact_inbox, archived: archived, occurred_at: message.sent_at))
 
@@ -197,8 +226,11 @@ class Whatsapp::Session::Inbound::HistoryImporter
     conversation
   end
 
+  # A file the dump carried no reference for goes to the inbox's history queue, which asks
+  # for it by message id (Whatsapp::Session::HistoryMedia).
   def write(conversation, sender, message)
     inbound::MessageWriter.new(conversation: conversation, inbound: message, sender: sender, imported: true).perform
+                          .tap { |stored| Whatsapp::Session::HistoryMedia.track(stored) if stored.is_a?(Message) }
   end
 
   # What the suppressed callbacks would have kept up to date, applied once per

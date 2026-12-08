@@ -6,7 +6,10 @@ import { useRouter, useRoute } from 'vue-router';
 import { useUISettings } from 'dashboard/composables/useUISettings';
 import { useInboxSignatures } from 'dashboard/composables/useInboxSignatures';
 import { useAlert } from 'dashboard/composables';
-import { parseAPIErrorResponse } from 'dashboard/store/utils/api';
+import {
+  CONTACT_FIELD_LABELS,
+  requestErrorMessage,
+} from 'dashboard/helper/requestErrorMessage';
 import { ExceptionWithMessage } from 'shared/helpers/CustomErrors';
 import { debounce } from '@chatwoot/utils';
 import { emitter } from 'shared/helpers/mitt';
@@ -153,11 +156,13 @@ const handleSelectedContact = async ({ value, action, ...rest }) => {
       isCreatingContact.value = false;
     } catch (error) {
       isCreatingContact.value = false;
-      const message = parseAPIErrorResponse(error);
       useAlert(
-        typeof message === 'string'
-          ? message
-          : t('COMPOSE_NEW_CONVERSATION.CONTACT_CREATE.ERROR_MESSAGE')
+        requestErrorMessage(
+          error,
+          t,
+          'COMPOSE_NEW_CONVERSATION.CONTACT_CREATE.ERROR_MESSAGE',
+          CONTACT_FIELD_LABELS
+        )
       );
       return;
     }
@@ -216,6 +221,16 @@ const switchMode = mode => {
   groupFormRef.value?.resetForm();
 };
 
+const navigateToGroup = ({ conversationId }) => {
+  const url = frontendURL(
+    conversationUrl({
+      accountId: route.params.accountId,
+      id: conversationId,
+    })
+  );
+  router.push({ path: url });
+};
+
 const createGroup = async ({ inboxId, subject, participants }) => {
   try {
     const data = await store.dispatch('groupMembers/createGroup', {
@@ -223,7 +238,11 @@ const createGroup = async ({ inboxId, subject, participants }) => {
       subject,
       participants,
     });
-    pendingGroupNavigation.set(data.group_jid);
+    const existingId = pendingGroupNavigation.findOrWait(
+      data.group_jid,
+      store.getters.getAllConversations
+    );
+    if (existingId) navigateToGroup({ conversationId: existingId });
     groupFormRef.value?.resetForm();
     discardCompose();
     useAlert(t('GROUP.CREATE.SUCCESS_MESSAGE'));
@@ -288,6 +307,11 @@ const onPopoverShow = () => {
   // Cache-aware refetch, so newly synced WhatsApp templates show up here
   // even if the account-cache-invalidated websocket event was missed.
   store.dispatch('inboxes/get');
+  // A contact.updated websocket event replaces the contact in the store
+  // with a payload that has no contact_inboxes, so load them again here.
+  if (props.contactId) {
+    store.dispatch('contacts/fetchContactableInbox', props.contactId);
+  }
 };
 
 const onPopoverHide = () => {
@@ -326,16 +350,6 @@ watch(
   },
   { immediate: true, deep: true }
 );
-
-const navigateToGroup = ({ conversationId }) => {
-  const url = frontendURL(
-    conversationUrl({
-      accountId: route.params.accountId,
-      id: conversationId,
-    })
-  );
-  router.push({ path: url });
-};
 
 onMounted(() => {
   resetContacts();

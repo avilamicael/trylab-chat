@@ -27,7 +27,7 @@ class Api::V1::Accounts::ConversationsController < Api::V1::Accounts::BaseContro
 
   def index
     result = conversation_finder.perform
-    @conversations = result[:conversations]
+    @conversations = Conversations::MessageSummaryLoader.new(result[:conversations]).perform
     @conversations_count = result[:count]
   end
 
@@ -92,7 +92,7 @@ class Api::V1::Accounts::ConversationsController < Api::V1::Accounts::BaseContro
 
   def filter
     result = ::Conversations::FilterService.new(params.permit!, current_user, current_account).perform
-    @conversations = result[:conversations]
+    @conversations = Conversations::MessageSummaryLoader.new(result[:conversations]).perform
     @conversations_count = result[:count]
   rescue CustomExceptions::CustomFilter::InvalidAttribute,
          CustomExceptions::CustomFilter::InvalidOperator,
@@ -300,6 +300,18 @@ class Api::V1::Accounts::ConversationsController < Api::V1::Accounts::BaseContro
     head :ok
   end
 
+  # Asks for every history file this conversation is still missing, whatever its age: the
+  # inbox's automatic fetch stops at its window, and an old group is often the one somebody
+  # needs. The files arrive as updates of their messages.
+  def fetch_history_media
+    unless @conversation.inbox.channel.try(:session_provider?)
+      render json: { error: 'Inbox does not support history media' }, status: :unprocessable_entity and return
+    end
+
+    Whatsapp::Session::ConversationHistoryMediaJob.perform_later(@conversation)
+    head :accepted
+  end
+
   # Asked by the dashboard when it opens a conversation whose number was flagged as having no
   # WhatsApp. Only a flag older than the recheck window goes back to the provider, so opening
   # the same conversation again and again costs one lookup per window, not one per open. The
@@ -419,7 +431,8 @@ class Api::V1::Accounts::ConversationsController < Api::V1::Accounts::BaseContro
       inbox: @inbox,
       source_id: params[:source_id],
       hmac_verified: hmac_verified?,
-      validate_whatsapp_phone: true
+      validate_whatsapp_phone: true,
+      from_api: true
     ).perform
   end
 

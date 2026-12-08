@@ -1055,7 +1055,13 @@ export default {
         :href-link-text="$t('CONVERSATION.INSTAGRAM_RESTRICTION_STATUS_LINK')"
       />
       <Banner
-        v-if="!currentChat.can_reply"
+        v-if="currentChat.anonymous_caller"
+        color-scheme="alert"
+        class="mx-2 mt-2 overflow-hidden rounded-lg"
+        :banner-message="$t('CONVERSATION.ANONYMOUS_CALLER_CANNOT_REPLY')"
+      />
+      <Banner
+        v-else-if="!currentChat.can_reply"
         color-scheme="alert"
         class="mx-2 mt-2 overflow-hidden rounded-lg"
         :banner-message="replyWindowBannerMessage"
@@ -1125,6 +1131,7 @@ export default {
           v-if="canRequestOlderMessages"
           :conversation-id="currentChat.id"
           :exhausted="historyExhausted"
+          :single-conversation="inbox.lock_to_single_conversation"
         />
         <ContactConversationLink
           v-if="olderConversation && listLoadingStatus"

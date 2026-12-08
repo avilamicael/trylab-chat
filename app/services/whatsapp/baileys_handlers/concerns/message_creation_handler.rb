@@ -3,6 +3,21 @@ module Whatsapp::BaileysHandlers::Concerns::MessageCreationHandler # rubocop:dis
 
   private
 
+  # The inbox a message is filed in: a group's owner while GroupRelayHandler files a message
+  # another member delivered, this one otherwise.
+  def filing_inbox
+    @filing_admission&.owner_inbox || inbox
+  end
+
+  def relaying?
+    @filing_admission.present?
+  end
+
+  # A relayed message names the inbox that delivered it, which is where its file is fetched.
+  def relay_content_attributes
+    relaying? ? { Whatsapp::Groups::Admission::DELIVERED_BY => inbox.id } : {}
+  end
+
   def build_and_save_message(conversation:, sender:, attach_media: false)
     return build_and_save_contact_messages(conversation: conversation, sender: sender) if message_type == 'contact'
 
@@ -13,7 +28,7 @@ module Whatsapp::BaileysHandlers::Concerns::MessageCreationHandler # rubocop:dis
 
     @message.save!
 
-    inbox.channel.received_messages([@message], conversation) if incoming?
+    inbox.channel.received_messages([@message], conversation) if incoming? && !relaying?
 
     @message
   end
@@ -22,12 +37,12 @@ module Whatsapp::BaileysHandlers::Concerns::MessageCreationHandler # rubocop:dis
   # sender, while a message the session sent (echoed back by WhatsApp) is stored sender-less.
   def webhook_message_attributes(sender)
     {
-      account_id: inbox.account_id,
-      inbox_id: inbox.id,
+      account_id: filing_inbox.account_id,
+      inbox_id: filing_inbox.id,
       source_id: raw_message_id,
       sender: incoming? ? sender : nil,
       message_type: incoming? ? :incoming : :outgoing,
-      content_attributes: build_message_content_attributes
+      content_attributes: build_message_content_attributes.merge(relay_content_attributes)
     }
   end
 
@@ -43,13 +58,20 @@ module Whatsapp::BaileysHandlers::Concerns::MessageCreationHandler # rubocop:dis
   # meanwhile would otherwise reopen it or open a stray new one just to hold a message that is
   # already stored. The lookup spans every conversation the contact has in this inbox, since that
   # is where the sent message can be, and answers with the conversation actually holding it.
-  def confirm_reserved_outgoing_message(contact)
-    return false if incoming?
+  #
+  # `any_direction` is for a group: a reply sent as another member inbox (Whatsapp::Groups::SendAs)
+  # comes back to the owner as that member's incoming message, under the id the owner's thread
+  # reserved for it.
+  def confirm_reserved_outgoing_message(contact, any_direction: false)
+    return false if incoming? && !any_direction
 
     reserved = Message.where(conversation_id: contact.conversations.where(inbox_id: inbox.id).select(:id))
                       .where(message_type: :outgoing)
-                      .where("(content_attributes#>>'{}')::jsonb->>'pending_source_id' = ?", raw_message_id)
-                      .first
+    # A participant's message can only be the echo of a reply sent as that member. Held to those,
+    # the lookup reads the partial index on them (index_messages_on_sent_via_conversation), not
+    # the group's history, and an old row a retry reserved a fresh id on is still found.
+    reserved = reserved.where(account_id: inbox.account_id).where.not(sent_via_inbox_id: nil) if incoming?
+    reserved = reserved.where("(content_attributes#>>'{}')::jsonb->>'pending_source_id' = ?", raw_message_id).first
     return false if reserved.nil?
 
     confirm_source_id(reserved) if reserved.source_id.blank?
@@ -73,7 +95,7 @@ module Whatsapp::BaileysHandlers::Concerns::MessageCreationHandler # rubocop:dis
       reserved, { source_id: raw_message_id }
     ) == :revoke
 
-    ::Messages::DeleteOnChannelJob.perform_later(reserved.id)
+    Whatsapp::Groups::SendAsDeleteJob.for(reserved).perform_later(reserved.id)
   end
 
   # Mirrors the Cloud provider (create_contact_messages): one message per shared
@@ -81,7 +103,7 @@ module Whatsapp::BaileysHandlers::Concerns::MessageCreationHandler # rubocop:dis
   # in the contact bubble instead of as plain text.
   def build_and_save_contact_messages(conversation:, sender:)
     messages = baileys_contacts.filter_map { |contact| build_contact_message(conversation, sender, contact) }
-    inbox.channel.received_messages(messages, conversation) if incoming? && messages.any?
+    inbox.channel.received_messages(messages, conversation) if incoming? && !relaying? && messages.any?
     @message = messages.last
   end
 
@@ -141,7 +163,7 @@ module Whatsapp::BaileysHandlers::Concerns::MessageCreationHandler # rubocop:dis
     # Scope by inbox: the senderless outgoing branch would otherwise match any
     # reaction with the same provider message id, and two inboxes that ever
     # receive colliding WhatsApp ids would step on each other's rows.
-    base = Message.where(inbox_id: inbox.id)
+    base = Message.where(inbox_id: filing_inbox.id)
                   .where("#{json_path}->>'is_reaction' = 'true'")
                   .where("#{json_path}->>'in_reply_to_external_id' = ?", target_external_id)
     matches = if incoming?
@@ -172,7 +194,7 @@ module Whatsapp::BaileysHandlers::Concerns::MessageCreationHandler # rubocop:dis
       content_attributes[:is_reaction] = true
     elsif reply_to_message_id
       content_attributes[:in_reply_to_external_id] = reply_to_message_id
-    elsif type.in?(%w[unsupported masked])
+    elsif type.in?(%w[unsupported masked view_once])
       add_contentless_attributes(content_attributes, type)
     end
 
@@ -184,13 +206,14 @@ module Whatsapp::BaileysHandlers::Concerns::MessageCreationHandler # rubocop:dis
     content_attributes
   end
 
-  # A row with nothing to render. Both kinds go through the unsupported bubble, which
+  # A row with nothing to render. All kinds go through the unsupported bubble, which
   # is what already strips the reply/reaction affordances an empty row must not offer;
-  # the masked flag only swaps the copy for one that names WhatsApp's masking instead
-  # of blaming a message type we failed to parse.
+  # the masked and view-once flags only swap the copy for one that names why WhatsApp
+  # withheld the content instead of blaming a message type we failed to parse.
   def add_contentless_attributes(content_attributes, type)
     content_attributes[:is_unsupported] = true
     content_attributes[:is_masked] = true if type == 'masked'
+    content_attributes[:is_view_once] = true if type == 'view_once'
   end
 
   # Persists the structured card payload. A rich shape with neither text/buttons
@@ -207,7 +230,7 @@ module Whatsapp::BaileysHandlers::Concerns::MessageCreationHandler # rubocop:dis
   end
 
   def attach_media_to_message
-    attachment_file = download_attachment_file
+    attachment_file = @group_media ? prefetched_group_media : download_attachment_file
     msg = unwrap_message_content(@raw_message[:message])
 
     attachment = @message.attachments.build(
@@ -219,6 +242,14 @@ module Whatsapp::BaileysHandlers::Concerns::MessageCreationHandler # rubocop:dis
   rescue Down::Error => e
     @message.is_unsupported = true
     Rails.logger.error "Failed to download attachment for message #{raw_message_id}: #{e.message}"
+  end
+
+  # A group's file, fetched before any chat lock was taken (GroupRelayHandler); never inside one.
+  # Missing only when the group was shown between that check and the lock.
+  def prefetched_group_media
+    raise @group_media[:error] if @group_media.key?(:error)
+
+    @group_media[:file] || raise(Down::Error, 'the group file was not fetched before filing')
   end
 
   def download_attachment_file
